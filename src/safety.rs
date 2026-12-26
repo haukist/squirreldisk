@@ -167,7 +167,18 @@ impl Rules {
                     for sub in ["AppData", "AppData/Local", "AppData/Roaming", "AppData/LocalLow", "Documents", "Desktop", "Downloads", "Pictures"] {
                         r.forbidden_exact.push(under(sub));
                     }
-                    for sub in ["NTUSER.DAT", ".ssh", ".gnupg"] {
+                    for sub in [
+                        "NTUSER.DAT",
+                        ".ssh",
+                        ".gnupg",
+                        ".aws",
+                        ".kube",
+                        "AppData/Roaming/Microsoft/Protect",
+                        "AppData/Roaming/Microsoft/Credentials",
+                        "AppData/Local/Microsoft/Credentials",
+                        "AppData/Roaming/Microsoft/Vault",
+                        "AppData/Local/Microsoft/Vault",
+                    ] {
                         r.forbidden_trees.push(under(sub));
                     }
                     r.caution_trees.push(under("AppData"));
@@ -280,6 +291,18 @@ impl Rules {
             if let Ok(canon_parent) = std::fs::canonicalize(parent) {
                 let resolved = canon_parent.join(name);
                 strictest = merge(strictest, self.check(&resolved.to_string_lossy()));
+                if strictest.is_forbidden() {
+                    return strictest;
+                }
+            }
+        }
+        // Also resolve a non-symlink leaf itself so Windows 8.3 short names
+        // (e.g. `C:\WINDOW~1`, `C:\PROGRA~1`) are checked against full names.
+        if let Ok(md) = std::fs::symlink_metadata(&abs) {
+            if !md.file_type().is_symlink() {
+                if let Ok(canon) = std::fs::canonicalize(&abs) {
+                    strictest = merge(strictest, self.check(&canon.to_string_lossy()));
+                }
             }
         }
         strictest
@@ -386,8 +409,38 @@ mod tests {
         let r = Rules::for_os(Os::Windows, Some("C:\\Users\\Me"));
         assert!(r.check("C:\\Users\\Me\\.ssh\\id_ed25519").is_forbidden());
         assert!(r.check("C:\\Users\\Me\\.gnupg\\pubring.kbx").is_forbidden());
+        assert!(r.check("C:\\Users\\Me\\.aws\\credentials").is_forbidden());
+        assert!(r.check("C:\\Users\\Me\\.kube\\config").is_forbidden());
+        assert!(r.check("C:\\Users\\Me\\AppData\\Roaming\\Microsoft\\Protect\\S-1-5-21").is_forbidden());
+        assert!(r.check("C:\\Users\\Me\\AppData\\Roaming\\Microsoft\\Credentials\\abc").is_forbidden());
+        assert!(r.check("C:\\Users\\Me\\AppData\\Local\\Microsoft\\Credentials\\abc").is_forbidden());
+        assert!(r.check("C:\\Users\\Me\\AppData\\Roaming\\Microsoft\\Vault\\def").is_forbidden());
+        assert!(r.check("C:\\Users\\Me\\AppData\\Local\\Microsoft\\Vault\\def").is_forbidden());
         assert!(r.check("relative\\path").is_forbidden());
         assert!(r.check("C:relative").is_forbidden());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn check_local_resolves_windows_paths() {
+        let r = Rules::current();
+        let dir = std::env::temp_dir().join(format!("sqd-safety-win-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let link = dir.join("win_link");
+        let created = std::process::Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .arg(&link)
+            .arg(r"C:\Windows")
+            .status()
+            .is_ok_and(|s| s.success());
+        if created {
+            // Lexical path is under temp, but canonical parent resolves to C:\Windows.
+            assert!(r.check_local(&link.join("System32").to_string_lossy()).is_forbidden());
+            let _ = std::fs::remove_dir(&link);
+        }
+        assert!(!r.check_local(&dir.to_string_lossy()).is_forbidden());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[cfg(unix)]
