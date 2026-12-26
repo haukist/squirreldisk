@@ -36,8 +36,10 @@ const MAX_DOWNLOAD_BYTES: u64 = 256 << 20;
 /// `http_agent` enforces `https_only(true)` across redirects.
 pub fn valid_release_url(url: &str) -> bool {
     let prefix = format!("https://github.com/{GITHUB_REPO}/releases/download/");
-    url.starts_with(&prefix)
-        && url.len() > prefix.len()
+    let Some(rest) = url.strip_prefix(&prefix) else { return false };
+    let Some((tag, asset)) = rest.rsplit_once('/') else { return false };
+    !tag.is_empty()
+        && !asset.is_empty()
         && !url.contains("..")
         && !url.to_ascii_lowercase().contains("%2e")
         && !url.chars().any(|c| c.is_whitespace() || c.is_control() || matches!(c, '\\' | '"' | '<' | '>'))
@@ -634,6 +636,9 @@ mod tests {
         assert!(!super::valid_release_url(&format!("{base}bad file.zip")));
         assert!(!super::valid_release_url(&format!("{base}bad\"file.zip")));
         assert!(!super::valid_release_url(&base));
+        assert!(!super::valid_release_url(&format!("https://github.com/{}/releases/download/", super::GITHUB_REPO)));
+        assert!(!super::valid_release_url(&format!("https://github.com/{}/releases/download/v2.7.1", super::GITHUB_REPO)));
+        assert!(!super::valid_release_url(&format!("https://github.com/{}/releases/download//a.zip", super::GITHUB_REPO)));
     }
 
     #[test]

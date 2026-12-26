@@ -554,7 +554,9 @@ mod tests {
     }
 
     fn found(rules: &Rules, t: &Tree) -> Vec<String> {
-        let safety = crate::safety::Rules::for_os(Os::current(), Some("/Users/ann"));
+        let os = if t.root_path.as_bytes().get(1) == Some(&b':') { Os::Windows } else { Os::current() };
+        let home = if os == Os::Windows { Some(r"C:\Users\ann") } else { Some("/Users/ann") };
+        let safety = crate::safety::Rules::for_os(os, home);
         let mut v: Vec<String> = rules.find_with(t, &safety).hits.iter().map(|h| format!("{} {:?} {}", t.rel_components(h.node).join("/"), h.what, rules.rule(h.rule).name)).collect();
         v.sort();
         v
