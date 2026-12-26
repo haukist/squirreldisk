@@ -108,17 +108,21 @@ pub struct Release {
     pub notes: String,
     /// The executable for this platform (the AppImage when running from one).
     pub asset_url: Option<String>,
+    /// Expected lowercase SHA-256 hex digest for `asset_url`.
+    pub asset_sha256: Option<String>,
     /// macOS, running from `SquirrelDisk.app`: the zipped signed bundle.
     pub app_url: Option<String>,
+    /// Expected lowercase SHA-256 hex digest for `app_url`.
+    pub app_sha256: Option<String>,
 }
 
 impl Release {
-    /// Whether this release has something this copy of the app can install.
+    /// Whether this release has a checksum-verified build this copy of the app can install.
     pub fn installable(&self) -> bool {
         if running_bundle().is_some() {
-            self.app_url.is_some()
+            self.app_url.is_some() && self.app_sha256.is_some()
         } else {
-            self.asset_url.is_some()
+            self.asset_url.is_some() && self.asset_sha256.is_some()
         }
     }
 }
@@ -215,6 +219,45 @@ struct GhRelease {
 struct GhAsset {
     name: String,
     browser_download_url: String,
+    #[serde(default)]
+    digest: Option<String>,
+}
+
+/// Parses a SHA-256 digest from GitHub's `sha256:<64 hex>` format or a raw
+/// 64-character hex string (e.g. from a `.sha256` sidecar file).
+pub fn parse_sha256_digest(s: &str) -> Option<String> {
+    let token = s.trim_start_matches('\u{feff}').split_whitespace().next()?.trim();
+    let hex = token.strip_prefix("sha256:").or_else(|| token.strip_prefix("SHA256:")).unwrap_or(token);
+    if hex.len() != 64 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    Some(hex.to_ascii_lowercase())
+}
+
+fn hex_to_sha256(hex: &str) -> Option<[u8; 32]> {
+    if hex.len() != 64 {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    for (i, slot) in out.iter_mut().enumerate() {
+        *slot = u8::from_str_radix(hex.get(i * 2..i * 2 + 2)?, 16).ok()?;
+    }
+    Some(out)
+}
+
+fn resolve_asset_sha256(asset: &GhAsset, assets: &[GhAsset]) -> Option<String> {
+    if let Some(d) = asset.digest.as_deref().and_then(parse_sha256_digest) {
+        return Some(d);
+    }
+    let sidecar_name = format!("{}.sha256", asset.name);
+    let sidecar = assets.iter().find(|a| a.name == sidecar_name)?;
+    if !valid_release_url(&sidecar.browser_download_url) {
+        crate::launchlog::line(&format!("update: rejected untrusted checksum URL: {}", sidecar.browser_download_url));
+        return None;
+    }
+    let mut resp = http_agent().get(&sidecar.browser_download_url).call().ok()?;
+    let text = resp.body_mut().with_config().limit(4096).read_to_string().ok()?;
+    parse_sha256_digest(&text)
 }
 
 /// When running from an AppImage, the path of the .AppImage file (set by the
@@ -284,28 +327,37 @@ impl Updater {
                     }
                     ok
                 };
-                let asset = rel
-                    .assets
-                    .iter()
-                    .find(|a| {
-                        if appimage_path().is_some() {
-                            a.name == appimage_asset()
-                        } else {
-                            a.name == want || a.name == format!("{want}.exe")
-                        }
-                    })
-                    .map(|a| a.browser_download_url.clone())
-                    .filter(|u| check_url(u));
-                let app = running_bundle()
-                    .and_then(|_| rel.assets.iter().find(|a| a.name == MAC_APP_ASSET))
-                    .map(|a| a.browser_download_url.clone())
-                    .filter(|u| check_url(u));
-                Ok(State::Available(Release {
+                let resolve = |a: Option<&GhAsset>| -> (Option<String>, Option<String>) {
+                    let Some(a) = a else { return (None, None) };
+                    if !check_url(&a.browser_download_url) {
+                        return (None, None);
+                    }
+                    let Some(sha256) = resolve_asset_sha256(a, &rel.assets) else {
+                        crate::launchlog::line(&format!("update: missing or invalid SHA-256 checksum for {}", a.name));
+                        return (None, None);
+                    };
+                    (Some(a.browser_download_url.clone()), Some(sha256))
+                };
+                let (asset, asset_sha256) = resolve(rel.assets.iter().find(|a| {
+                    if appimage_path().is_some() {
+                        a.name == appimage_asset()
+                    } else {
+                        a.name == want || a.name == format!("{want}.exe")
+                    }
+                }));
+                let (app, app_sha256) = resolve(running_bundle().and_then(|_| rel.assets.iter().find(|a| a.name == MAC_APP_ASSET)));
+                let release = Release {
                     version: rel.tag_name.trim_start_matches('v').to_string(),
                     notes: rel.body,
                     asset_url: asset,
+                    asset_sha256,
                     app_url: app,
-                }))
+                    app_sha256,
+                };
+                if !release.installable() {
+                    return Err("release has no checksum-verified build for this platform".into());
+                }
+                Ok(State::Available(release))
             })();
             if let Ok(State::Available(release)) = &r {
                 *latest.lock().unwrap() = Some(release.clone());
@@ -326,14 +378,14 @@ impl Updater {
         *st.lock().unwrap() = State::Downloading;
         std::thread::spawn(move || {
             let r = if let Some(bundle) = running_bundle() {
-                match &rel.app_url {
-                    Some(url) => install_bundle(url, &bundle, &rel.version, &dl, &total, &ctx),
-                    None => Err("release has no signed macOS app bundle (refusing unsigned fallback)".to_string()),
+                match (&rel.app_url, &rel.app_sha256) {
+                    (Some(url), Some(sha256)) => install_bundle(url, sha256, &bundle, &rel.version, &dl, &total, &ctx),
+                    _ => Err("release has no checksum-verified signed macOS app bundle".to_string()),
                 }
             } else {
-                match &rel.asset_url {
-                    Some(url) => install_executable(url, &dl, &total, &ctx),
-                    None => Err("no build for this platform in the release".to_string()),
+                match (&rel.asset_url, &rel.asset_sha256) {
+                    (Some(url), Some(sha256)) => install_executable(url, sha256, &dl, &total, &ctx),
+                    _ => Err("release has no checksum-verified build for this platform".to_string()),
                 }
             };
             *st.lock().unwrap() = match r {
@@ -346,11 +398,15 @@ impl Updater {
 }
 
 /// Downloads `url` to a new file at `dest` (fails if `dest` already exists),
-/// counting progress in `dl` and `total`.
-fn download(url: &str, dest: &Path, dl: &AtomicU64, total: &AtomicU64, ctx: &eframe::egui::Context) -> Result<(), String> {
+/// verifies its SHA-256 digest against `expected_sha256`, and counts progress
+/// in `dl` and `total`.
+fn download(url: &str, expected_sha256: &str, dest: &Path, dl: &AtomicU64, total: &AtomicU64, ctx: &eframe::egui::Context) -> Result<(), String> {
     if !valid_release_url(url) {
         return Err("untrusted download URL".into());
     }
+    let expected = parse_sha256_digest(expected_sha256)
+        .and_then(|h| hex_to_sha256(&h))
+        .ok_or_else(|| "invalid expected SHA-256 checksum".to_string())?;
     let resp = http_agent().get(url).call().map_err(|e| e.to_string())?;
     let content_len = resp.body().content_length().unwrap_or(0);
     if content_len > MAX_DOWNLOAD_BYTES {
@@ -366,35 +422,47 @@ fn download(url: &str, dest: &Path, dl: &AtomicU64, total: &AtomicU64, ctx: &efr
         opts.mode(0o700);
     }
     let mut f = opts.open(dest).map_err(|e| e.to_string())?;
+    let mut hasher = ring::digest::Context::new(&ring::digest::SHA256);
     let mut buf = vec![0u8; 64 * 1024];
     let mut written = 0u64;
-    loop {
-        let n = reader.read(&mut buf).map_err(|e| e.to_string())?;
-        if n == 0 {
-            break;
+    let res = (|| -> Result<(), String> {
+        loop {
+            let n = reader.read(&mut buf).map_err(|e| e.to_string())?;
+            if n == 0 {
+                break;
+            }
+            written = written.saturating_add(n as u64);
+            if written > MAX_DOWNLOAD_BYTES {
+                return Err("the update exceeded the download size limit".into());
+            }
+            hasher.update(&buf[..n]);
+            std::io::Write::write_all(&mut f, &buf[..n]).map_err(|e| e.to_string())?;
+            dl.fetch_add(n as u64, Ordering::Relaxed);
+            ctx.request_repaint();
         }
-        written = written.saturating_add(n as u64);
-        if written > MAX_DOWNLOAD_BYTES {
-            return Err("the update exceeded the download size limit".into());
+        f.sync_all().map_err(|e| e.to_string())?;
+        drop(f);
+        if written < MIN_DOWNLOAD_BYTES {
+            return Err("downloaded file looks broken".into());
         }
-        std::io::Write::write_all(&mut f, &buf[..n]).map_err(|e| e.to_string())?;
-        dl.fetch_add(n as u64, Ordering::Relaxed);
-        ctx.request_repaint();
+        let actual = hasher.finish();
+        ring::constant_time::verify_slices_are_equal(actual.as_ref(), &expected)
+            .map_err(|_| "downloaded update failed SHA-256 verification".to_string())?;
+        Ok(())
+    })();
+    if res.is_err() {
+        let _ = std::fs::remove_file(dest);
     }
-    drop(f);
-    if written < MIN_DOWNLOAD_BYTES {
-        return Err("downloaded file looks broken".into());
-    }
-    Ok(())
+    res
 }
 
-/// Replaces the running executable (or the AppImage) with the one at `url`.
-fn install_executable(url: &str, dl: &AtomicU64, total: &AtomicU64, ctx: &eframe::egui::Context) -> Result<(), String> {
+/// Replaces the running executable (or the AppImage) with the verified file at `url`.
+fn install_executable(url: &str, expected_sha256: &str, dl: &AtomicU64, total: &AtomicU64, ctx: &eframe::egui::Context) -> Result<(), String> {
     let appimage = appimage_path();
     if let Some(target) = &appimage {
         // Download next to the AppImage so the final rename is atomic.
         let tmp = target.with_file_name(format!(".squirreldisk-update-{}-{}.AppImage", std::process::id(), random_hex()?));
-        if let Err(e) = download(url, &tmp, dl, total, ctx) {
+        if let Err(e) = download(url, expected_sha256, &tmp, dl, total, ctx) {
             let _ = std::fs::remove_file(&tmp);
             return Err(e);
         }
@@ -412,7 +480,7 @@ fn install_executable(url: &str, dl: &AtomicU64, total: &AtomicU64, ctx: &eframe
     let work = create_private_dir("squirreldisk-update")?;
     let r = (|| {
         let tmp = work.join("squirreldisk");
-        download(url, &tmp, dl, total, ctx)?;
+        download(url, expected_sha256, &tmp, dl, total, ctx)?;
         #[cfg(target_os = "macos")]
         check_binary(&tmp)?;
         #[cfg(unix)]
@@ -446,11 +514,11 @@ pub fn running_bundle() -> Option<PathBuf> {
 /// signed by [`MAC_TEAM_ID`], and swaps it into `bundle`. On any error the
 /// installed app is left as it was.
 #[cfg(target_os = "macos")]
-fn install_bundle(url: &str, bundle: &Path, version: &str, dl: &AtomicU64, total: &AtomicU64, ctx: &eframe::egui::Context) -> Result<(), String> {
+fn install_bundle(url: &str, expected_sha256: &str, bundle: &Path, version: &str, dl: &AtomicU64, total: &AtomicU64, ctx: &eframe::egui::Context) -> Result<(), String> {
     let work = create_private_dir("squirreldisk-update")?;
     let r = (|| {
         let zip = work.join("app.zip");
-        download(url, &zip, dl, total, ctx)?;
+        download(url, expected_sha256, &zip, dl, total, ctx)?;
         let unpacked = work.join("unpacked");
         run("/usr/bin/ditto", &["-x".as_ref(), "-k".as_ref(), zip.as_os_str(), unpacked.as_os_str()])?;
         let new_app = unpacked.join("SquirrelDisk.app");
@@ -462,7 +530,7 @@ fn install_bundle(url: &str, bundle: &Path, version: &str, dl: &AtomicU64, total
 }
 
 #[cfg(not(target_os = "macos"))]
-fn install_bundle(_: &str, _: &Path, _: &str, _: &AtomicU64, _: &AtomicU64, _: &eframe::egui::Context) -> Result<(), String> {
+fn install_bundle(_: &str, _: &str, _: &Path, _: &str, _: &AtomicU64, _: &AtomicU64, _: &eframe::egui::Context) -> Result<(), String> {
     Err("not on macOS".into())
 }
 
@@ -685,15 +753,46 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    #[test]
+    fn sha256_parsing_and_installable_check() {
+        let upper = "A".repeat(64);
+        let lower = "a".repeat(64);
+        assert_eq!(super::parse_sha256_digest(&format!("sha256:{upper}")), Some(lower.clone()));
+        assert_eq!(super::parse_sha256_digest(&format!("SHA256:{upper}")), Some(lower.clone()));
+        assert_eq!(super::parse_sha256_digest(&format!("\u{feff}{upper}  squirreldisk.exe\n")), Some(lower.clone()));
+        assert_eq!(super::parse_sha256_digest("   "), None);
+        assert_eq!(super::parse_sha256_digest("sha512:abc"), None);
+        assert_eq!(super::parse_sha256_digest("abc"), None);
+        assert_eq!(super::parse_sha256_digest(&"g".repeat(64)), None);
+        assert!(super::hex_to_sha256(&lower).is_some());
+        assert!(super::hex_to_sha256("short").is_none());
+
+        let r_no_hash = super::Release {
+            version: "9.9.9".into(),
+            notes: String::new(),
+            asset_url: Some("https://example.com/a.exe".into()),
+            asset_sha256: None,
+            app_url: Some("https://example.com/a.zip".into()),
+            app_sha256: None,
+        };
+        assert!(!r_no_hash.installable());
+        let r_with_hash = super::Release {
+            asset_sha256: Some(lower.clone()),
+            app_sha256: Some(lower),
+            ..r_no_hash
+        };
+        assert!(r_with_hash.installable());
+    }
+
     /// End-to-end check against a real signed app, run by hand:
-    /// SD_TEST_BUNDLE=<installed .app> SD_TEST_URL=<zip url> SD_TEST_VERSION=<x.y.z> cargo test -- --ignored install_signed_bundle
+    /// SD_TEST_BUNDLE=<installed .app> SD_TEST_URL=<zip url> SD_TEST_SHA256=<hex> SD_TEST_VERSION=<x.y.z> cargo test -- --ignored install_signed_bundle
     #[cfg(target_os = "macos")]
     #[test]
     #[ignore]
     fn install_signed_bundle() {
         let var = |k| std::env::var(k).unwrap();
         let (dl, total) = (super::AtomicU64::new(0), super::AtomicU64::new(0));
-        let r = super::install_bundle(&var("SD_TEST_URL"), std::path::Path::new(&var("SD_TEST_BUNDLE")), &var("SD_TEST_VERSION"), &dl, &total, &Default::default());
+        let r = super::install_bundle(&var("SD_TEST_URL"), &var("SD_TEST_SHA256"), std::path::Path::new(&var("SD_TEST_BUNDLE")), &var("SD_TEST_VERSION"), &dl, &total, &Default::default());
         r.unwrap();
     }
 }

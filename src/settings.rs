@@ -85,7 +85,7 @@ impl Default for Settings {
             volume: 0.6,
             shader_fx: true,
             auto_update: true,
-            auto_install: true,
+            auto_install: false,
             rings: 6,
             chart_style: "sunburst".into(),
             watch_fs: true,

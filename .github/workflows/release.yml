@@ -35,7 +35,7 @@ jobs:
           APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
           APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
           # a tagged release of this repository is never published unsigned
-          REQUIRE_SIGNING: ${{ startsWith(github.ref, 'refs/tags/') && github.repository == 'adileo/squirreldisk' }}
+          REQUIRE_SIGNING: ${{ startsWith(github.ref, 'refs/tags/') && github.repository == 'haukist/squirreldisk' }}
         # also makes squirreldisk-{aarch64,x86_64}-apple-darwin, which the
         # in-app updater of versions before 2.7.0 installs: keep publishing them
         run: |
@@ -52,17 +52,28 @@ jobs:
         with:
           name: macos
           path: SquirrelDisk-macOS.dmg
+      - name: Generate SHA-256 checksums
+        run: |
+          for f in SquirrelDisk-macOS.dmg SquirrelDisk-macOS-app.zip squirreldisk-aarch64-apple-darwin squirreldisk-x86_64-apple-darwin squirreldisk-agent-aarch64-apple-darwin squirreldisk-agent-x86_64-apple-darwin; do
+            if [ -f "$f" ]; then shasum -a 256 "$f" | awk '{print $1 "  " $2}' > "$f.sha256"; fi
+          done
       - uses: softprops/action-gh-release@v2
         if: startsWith(github.ref, 'refs/tags/')
         with:
           body_path: .github/release-notes.md
           files: |
             SquirrelDisk-macOS.dmg
+            SquirrelDisk-macOS.dmg.sha256
             SquirrelDisk-macOS-app.zip
+            SquirrelDisk-macOS-app.zip.sha256
             squirreldisk-aarch64-apple-darwin
+            squirreldisk-aarch64-apple-darwin.sha256
             squirreldisk-x86_64-apple-darwin
+            squirreldisk-x86_64-apple-darwin.sha256
             squirreldisk-agent-aarch64-apple-darwin
+            squirreldisk-agent-aarch64-apple-darwin.sha256
             squirreldisk-agent-x86_64-apple-darwin
+            squirreldisk-agent-x86_64-apple-darwin.sha256
 
   windows:
     runs-on: windows-latest
@@ -93,13 +104,22 @@ jobs:
           path: |
             SquirrelDisk-Windows.msi
             exe-icon.png
+      - name: Generate SHA-256 checksums
+        shell: pwsh
+        run: |
+          foreach ($f in @("SquirrelDisk-Windows.msi", "squirreldisk-x86_64-pc-windows-msvc.exe")) {
+            $h = (Get-FileHash -Algorithm SHA256 -Path $f).Hash.ToLowerInvariant()
+            "$h  $f" | Set-Content -Encoding ascii -NoNewline "$f.sha256"
+          }
       - uses: softprops/action-gh-release@v2
         if: startsWith(github.ref, 'refs/tags/')
         with:
           body_path: .github/release-notes.md
           files: |
             SquirrelDisk-Windows.msi
+            SquirrelDisk-Windows.msi.sha256
             squirreldisk-x86_64-pc-windows-msvc.exe
+            squirreldisk-x86_64-pc-windows-msvc.exe.sha256
 
   linux:
     runs-on: ubuntu-22.04
@@ -143,7 +163,7 @@ jobs:
           cp assets/icon/icon-256.png AppDir/.DirIcon
           # update info lets AppImageUpdate / Gear Lever update it in place
           ARCH=x86_64 APPIMAGE_EXTRACT_AND_RUN=1 ./appimagetool \
-            -u "gh-releases-zsync|adileo|squirreldisk|latest|SquirrelDisk-x86_64.AppImage.zsync" \
+            -u "gh-releases-zsync|haukist|squirreldisk|latest|SquirrelDisk-x86_64.AppImage.zsync" \
             AppDir SquirrelDisk-x86_64.AppImage
           # smoke test: the bundled binary starts
           APPIMAGE_EXTRACT_AND_RUN=1 ./SquirrelDisk-x86_64.AppImage --version
@@ -162,14 +182,24 @@ jobs:
             cargo zigbuild --release --no-default-features --target $t
             cp target/$t/release/squirreldisk squirreldisk-agent-$t
           done
+      - name: Generate SHA-256 checksums
+        run: |
+          for f in SquirrelDisk-x86_64.AppImage SquirrelDisk-Linux-x86_64.tar.gz squirreldisk-x86_64-unknown-linux-gnu squirreldisk-agent-x86_64-unknown-linux-musl squirreldisk-agent-aarch64-unknown-linux-musl; do
+            sha256sum "$f" > "$f.sha256"
+          done
       - uses: softprops/action-gh-release@v2
         if: startsWith(github.ref, 'refs/tags/')
         with:
           body_path: .github/release-notes.md
           files: |
             SquirrelDisk-x86_64.AppImage
+            SquirrelDisk-x86_64.AppImage.sha256
             SquirrelDisk-x86_64.AppImage.zsync
             SquirrelDisk-Linux-x86_64.tar.gz
+            SquirrelDisk-Linux-x86_64.tar.gz.sha256
             squirreldisk-x86_64-unknown-linux-gnu
+            squirreldisk-x86_64-unknown-linux-gnu.sha256
             squirreldisk-agent-x86_64-unknown-linux-musl
+            squirreldisk-agent-x86_64-unknown-linux-musl.sha256
             squirreldisk-agent-aarch64-unknown-linux-musl
+            squirreldisk-agent-aarch64-unknown-linux-musl.sha256

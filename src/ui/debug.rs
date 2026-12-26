@@ -73,7 +73,7 @@ impl App {
         if let Ok(u) = std::env::var("SQD_UPDATE") {
             use crate::update::{Release, State};
             let notes = std::env::var("SQD_UPDATE_NOTES").ok().and_then(|f| std::fs::read_to_string(f).ok()).unwrap_or_default();
-            let release = Release { version: "9.9.9".into(), notes, asset_url: (!self.settings.auto_install).then(String::new), app_url: None };
+            let release = Release { version: "9.9.9".into(), notes, asset_url: (!self.settings.auto_install).then(String::new), asset_sha256: None, app_url: None, app_sha256: None };
             *self.updater.latest.lock().unwrap() = Some(release.clone());
             *self.updater.state.lock().unwrap() = match u.as_str() {
                 "available" => State::Available(release),
