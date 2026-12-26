@@ -1240,13 +1240,37 @@ pub fn os_open_url(url: &str) {
     os_open(url, false);
 }
 
+/// Returns whether `path` refers to a Windows executable, script, installer, or
+/// shortcut that should be revealed in Explorer instead of launched directly.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub fn is_windows_executable(path: &str) -> bool {
+    if path.contains("://") {
+        return false;
+    }
+    let trimmed = path.trim_end_matches([' ', '.']);
+    let name = trimmed.rsplit(['/', '\\']).next().unwrap_or(trimmed);
+    // Strip NTFS Alternate Data Stream suffix (e.g. `foo.exe:stream` -> `foo.exe`).
+    let base = name.split(':').next().unwrap_or(name).trim_end_matches([' ', '.']);
+    let Some((_, ext)) = base.rsplit_once('.') else { return false };
+    const EXTS: &[&str] = &[
+        "exe", "bat", "cmd", "com", "msi", "msp", "msu", "ps1", "psm1", "psd1", "vbs", "vbe",
+        "js", "jse", "wsf", "wsh", "ws", "sct", "wsc", "scr", "pif", "lnk", "hta", "reg",
+        "msc", "cpl", "jar", "appref-ms", "appx", "msix", "gadget", "xll", "diagcab", "crt",
+        "cer", "inf", "url", "scf", "shb", "shs",
+    ];
+    EXTS.iter().any(|e| ext.eq_ignore_ascii_case(e))
+}
+
 /// Opens a path with the OS default handler, or reveals it in the file manager.
+/// On Windows, executable/script/shortcut files are always revealed rather than run.
 pub fn os_open(path: &str, reveal: bool) {
     if path.is_empty() || path.chars().any(|c| c.is_control()) {
         return;
     }
     #[cfg(windows)]
     {
+        // Never execute binaries/scripts/shortcuts when opening from disk views.
+        let reveal = reveal || is_windows_executable(path);
         // The shell's own calls take the path as it is. Explorer's command
         // line doesn't: a quoted "/select,…" (as Rust writes it when the
         // path has a space), a comma or a \\?\ prefix make it open Documents
@@ -1398,5 +1422,37 @@ mod tests {
         assert!(!valid_open_url("https://example.com/a b"));
         assert!(!valid_open_url("https://example.com/a\nb"));
         assert!(!valid_open_url("https://user@example.com/"));
+    }
+
+    #[test]
+    fn windows_executable_detection() {
+        for p in [
+            r"C:\Downloads\setup.exe",
+            r"C:\Downloads\INSTALL.EXE",
+            r"C:\temp\run.bat",
+            r"C:\temp\script.ps1",
+            r"C:\temp\shortcut.lnk",
+            r"C:\temp\x.cmd ",
+            r"C:\temp\y.exe.",
+            r"C:\temp\a.b.msi",
+            r"C:\temp\x.exe:ads",
+            r"C:\temp\x.exe:foo.txt",
+            r"C:\temp\cert.crt",
+            r"C:\temp\pkg.msix",
+            r"\\server\share\setup.exe",
+        ] {
+            assert!(is_windows_executable(p), "expected executable: {p}");
+        }
+        for p in [
+            r"C:\docs\report.pdf",
+            r"C:\docs\notes.txt",
+            r"C:\docs\folder",
+            r"C:\docs\exe",
+            r"C:\temp\",
+            "...",
+            "https://example.com/setup.exe",
+        ] {
+            assert!(!is_windows_executable(p), "expected non-executable: {p}");
+        }
     }
 }
