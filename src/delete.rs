@@ -256,10 +256,33 @@ fn timestamp_day() -> String {
     timestamp()
 }
 
-/// Removes a file or directory tree without following symlinks, reporting progress.
+/// Returns true on Windows when `md` describes a directory symlink or NTFS
+/// junction / mount-point reparse point, which must be removed with
+/// `remove_dir` without descending into its target.
+fn is_dir_symlink_or_junction(md: &std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::{FileTypeExt, MetadataExt};
+        const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        let ft = md.file_type();
+        let attrs = md.file_attributes();
+        ft.is_symlink_dir() || (attrs & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT) == (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = md;
+        false
+    }
+}
+
+/// Removes a file or directory tree without following symlinks or junctions, reporting progress.
 pub fn remove_all(path: &Path, p: &DeleteProgress) -> Result<(), String> {
     let md = std::fs::symlink_metadata(path).map_err(|e| e.to_string())?;
-    if md.is_dir() {
+    if is_dir_symlink_or_junction(&md) {
+        return std::fs::remove_dir(path).map_err(|e| format!("{}: {e}", path.display()));
+    }
+    if md.file_type().is_dir() {
         let rd = std::fs::read_dir(path).map_err(|e| format!("{}: {e}", path.display()))?;
         for e in rd.flatten() {
             if p.cancel.load(Ordering::Relaxed) {
@@ -462,7 +485,10 @@ fn shred_file(path: &Path, md: &std::fs::Metadata, p: &DeleteProgress) -> Result
 /// Like [`remove_all`], but securely erases every regular file first.
 pub fn remove_all_secure(path: &Path, p: &DeleteProgress) -> Result<(), String> {
     let md = std::fs::symlink_metadata(path).map_err(|e| e.to_string())?;
-    if md.is_dir() {
+    if is_dir_symlink_or_junction(&md) {
+        return std::fs::remove_dir(path).map_err(|e| format!("{}: {e}", path.display()));
+    }
+    if md.file_type().is_dir() {
         let rd = std::fs::read_dir(path).map_err(|e| format!("{}: {e}", path.display()))?;
         for e in rd.flatten() {
             if p.cancel.load(Ordering::Relaxed) {
@@ -674,6 +700,36 @@ mod tests {
         remove_all_secure(&link, &p).unwrap();
         assert!(!link.exists() && fs::symlink_metadata(&link).is_err());
         assert_eq!(fs::read(&keep).unwrap(), b"keep me");
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn remove_does_not_descend_into_ntfs_junction() {
+        let base = fake_dir("junction");
+        let target = base.join("junk");
+        let j1 = base.join("j1");
+        let j2 = base.join("j2");
+        for j in [&j1, &j2] {
+            let st = Command::new("cmd").args(["/c", "mklink", "/J"]).arg(j).arg(&target).status().unwrap();
+            assert!(st.success(), "mklink /J failed");
+        }
+        let p = DeleteProgress::default();
+        remove_all(&j1, &p).unwrap();
+        assert!(fs::symlink_metadata(&j1).is_err());
+        assert!(target.join("a.bin").exists() && target.join("deep/b.bin").exists());
+        // Recursive removal of a parent directory containing a junction must preserve the target.
+        let holder = base.join("holder");
+        fs::create_dir_all(&holder).unwrap();
+        let nested = holder.join("j_nested");
+        let st = Command::new("cmd").args(["/c", "mklink", "/J"]).arg(&nested).arg(&target).status().unwrap();
+        assert!(st.success(), "mklink /J nested failed");
+        remove_all(&holder, &p).unwrap();
+        assert!(!holder.exists());
+        assert!(target.join("a.bin").exists() && target.join("deep/b.bin").exists());
+        remove_all_secure(&j2, &p).unwrap();
+        assert!(fs::symlink_metadata(&j2).is_err());
+        assert!(target.join("a.bin").exists() && target.join("deep/b.bin").exists());
         fs::remove_dir_all(&base).unwrap();
     }
 }
