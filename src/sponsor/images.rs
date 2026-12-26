@@ -53,27 +53,32 @@ pub enum State {
 /// Pictures by URL, filled in the background.
 pub type Store = Arc<Mutex<HashMap<String, State>>>;
 
+#[allow(dead_code)]
 fn cache_dir() -> Option<PathBuf> {
     crate::settings::config_dir().map(|d| d.join("sponsor-images"))
 }
 
+#[allow(dead_code)]
 fn cache_name(url: &str) -> String {
     format!("{:016x}", xxhash_rust::xxh3::xxh3_64(url.as_bytes()))
 }
 
 /// What the server said about a cached picture.
+#[allow(dead_code)]
 #[derive(Default, serde::Serialize, serde::Deserialize)]
 struct Meta {
     /// Usable without asking until this time (seconds since 1970).
     fresh_until: u64,
 }
 
+#[allow(dead_code)]
 fn now() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
 /// What `Cache-Control` allows: whether to keep a copy, and for how long it
 /// needs no new request (seconds, capped at [`MAX_CACHE_AGE`]).
+#[allow(dead_code)]
 fn freshness(cache_control: Option<&str>) -> (bool, u64) {
     let mut age = 0u64;
     for d in cache_control.unwrap_or("").split(',').map(|d| d.trim().to_ascii_lowercase()) {
@@ -98,6 +103,7 @@ fn safe_local_rel(rel: &str) -> bool {
 }
 
 /// Collects up to [`MAX_PREFETCH`] unique picture URLs across the catalog.
+#[allow(dead_code)]
 fn prefetch_urls(ads: &[Ad]) -> Vec<&str> {
     let mut seen = HashSet::new();
     let mut urls = Vec::new();
@@ -116,10 +122,12 @@ fn prefetch_urls(ads: &[Ad]) -> Vec<&str> {
 
 /// Prefetches unique picture URLs uniformly across the whole catalog so no
 /// single-ad fetch can leak which targeting rule matched locally.
+#[allow(dead_code)]
 pub fn prefetch(store: &Store, ads: &[Ad], measurement: bool) {
     request_remote(store, prefetch_urls(ads).into_iter(), measurement);
 }
 
+#[allow(dead_code)]
 fn request_remote<'a>(store: &Store, urls: impl Iterator<Item = &'a str>, measurement: bool) {
     for url in urls {
         {
@@ -166,6 +174,7 @@ pub fn request_local<'a>(store: &Store, urls: impl Iterator<Item = &'a str>, dir
 
 /// The picture at `url`, from the disk cache while it is fresh, else fetched
 /// from the server without sending ETag / Last-Modified tracking headers.
+#[allow(dead_code)]
 fn cached_or_fetched(url: &str, measurement: bool) -> Option<Vec<u8>> {
     let dir = cache_dir();
     let data = dir.as_ref().map(|d| d.join(cache_name(url)));
@@ -202,6 +211,7 @@ fn cached_or_fetched(url: &str, measurement: bool) -> Option<Vec<u8>> {
 }
 
 /// Removes cached pictures no ad of the catalog uses.
+#[allow(dead_code)]
 pub fn prune_cache(ads: &[Ad]) {
     let Some(dir) = cache_dir() else { return };
     let keep: Vec<String> = ads.iter().flat_map(|a| a.picture_urls()).map(cache_name).collect();

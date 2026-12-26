@@ -93,8 +93,8 @@ impl Default for Settings {
             backup_folder: None,
             backup_remote: None,
             skipped_version: None,
-            personalized_sponsors: true,
-            sponsor_measurement: true,
+            personalized_sponsors: false,
+            sponsor_measurement: false,
             folder_menu: false,
             cli_offered: false,
             cleanup_stripes: true,
@@ -108,10 +108,14 @@ impl Settings {
     }
 
     pub fn load() -> Settings {
-        Self::path()
+        let mut s: Settings = Self::path()
             .and_then(|p| std::fs::read_to_string(p).ok())
             .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        // Sponsor networking is disabled in this fork.
+        s.personalized_sponsors = false;
+        s.sponsor_measurement = false;
+        s
     }
 
     pub fn save(&self) {

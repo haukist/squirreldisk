@@ -224,19 +224,19 @@ pub struct Sponsors {
 }
 
 impl Sponsors {
-    /// Downloads the catalog, prefetches all catalog images uniformly (so image
-    /// fetches never leak which targeted ad matched), and if allowed flushes
-    /// yesterday's view totals. Hourly refresh pings only run while measurement
-    /// is enabled.
-    pub fn start(measurement: bool) -> Sponsors {
+    /// Sponsor network communication is disabled: this clears any leftover
+    /// `sponsor_counts.json` and only reads a local file when `SQUIRRELDISK_ADS`
+    /// is explicitly set (no HTTP requests or background polling are started).
+    pub fn start(_measurement: bool) -> Sponsors {
         let catalog = Arc::new(Mutex::new(Vec::new()));
         let signals = Arc::new(Mutex::new(Signals { os: "", ..Default::default() }));
-        let pending = Arc::new(Mutex::new(wire::PendingCounts::load()));
+        let pending = Arc::new(Mutex::new(wire::PendingCounts::default()));
+        pending.lock().unwrap().clear();
         let images = images::Store::default();
-        let measure = Arc::new(AtomicBool::new(measurement));
+        let measure = Arc::new(AtomicBool::new(false));
         let file = std::env::var_os("SQUIRRELDISK_ADS").filter(|f| !f.is_empty()).map(std::path::PathBuf::from);
         let local = file.as_ref().map(|f| f.parent().map(|d| d.to_path_buf()).unwrap_or_default());
-        let (c, s, p, imgs, m) = (catalog.clone(), signals.clone(), pending.clone(), images.clone(), measure.clone());
+        let (c, s) = (catalog.clone(), signals.clone());
         std::thread::spawn(move || {
             let detected = Signals::detect();
             {
@@ -247,41 +247,17 @@ impl Sponsors {
             if let Some(file) = file {
                 // trying ads out: no network, nothing counted
                 *c.lock().unwrap() = wire::read_catalog_file(&file).unwrap_or_default();
-                return;
-            }
-            let allow_measure = m.load(Ordering::Relaxed);
-            if let Some(ads) = wire::fetch_catalog(false, allow_measure) {
-                images::prune_cache(&ads);
-                images::prefetch(&imgs, &ads, allow_measure);
-                *c.lock().unwrap() = ads;
-            }
-            if allow_measure {
-                wire::report_counts_if_due(&p, &m);
-            }
-            loop {
-                std::thread::sleep(std::time::Duration::from_secs(3600));
-                if !m.load(Ordering::Relaxed) {
-                    continue;
-                }
-                if let Some(ads) = wire::fetch_catalog(true, true) {
-                    images::prune_cache(&ads);
-                    images::prefetch(&imgs, &ads, true);
-                    *c.lock().unwrap() = ads;
-                }
             }
         });
         let seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(7);
         Sponsors { catalog, images, local, signals, seed, seen: Mutex::new(HashSet::new()), pending, measurement: measure }
     }
 
-    /// Updates the measurement flag live; turning it off clears any pending
-    /// local view counts from memory and disk.
-    pub fn set_measurement(&self, on: bool) {
-        self.measurement.store(on, Ordering::Relaxed);
-        if !on {
-            self.seen.lock().unwrap().clear();
-            self.pending.lock().unwrap().clear();
-        }
+    /// Measurement is permanently disabled; turning it off/on clears any local state.
+    pub fn set_measurement(&self, _on: bool) {
+        self.measurement.store(false, Ordering::Relaxed);
+        self.seen.lock().unwrap().clear();
+        self.pending.lock().unwrap().clear();
     }
 
     pub fn set_disk(&self, full: Option<f32>, external_drive: bool) {
@@ -342,25 +318,12 @@ impl Sponsors {
         Some(choice)
     }
 
-    /// Counts a view (at most once per ad and placement per launch).
-    pub fn record_view(&self, ad: &Ad, placement: &'static str, measurement: bool) {
-        if self.local.is_some() || !measurement {
-            return;
-        }
-        if self.seen.lock().unwrap().insert((ad.id.clone(), placement)) {
-            let mut p = self.pending.lock().unwrap();
-            p.add(&ad.id, placement);
-            p.save();
-        }
-    }
+    /// Disabled: views are never recorded when sponsor networking is off.
+    pub fn record_view(&self, _ad: &Ad, _placement: &'static str, _measurement: bool) {}
 
-    /// Where a click should go.
-    pub fn click_url(&self, ad: &Ad, placement: &'static str, measurement: bool) -> String {
-        if self.local.is_some() || !measurement {
-            ad.url.clone()
-        } else {
-            wire::click_redirect(&ad.id, placement)
-        }
+    /// Opens the sponsor destination URL directly without redirect tracking.
+    pub fn click_url(&self, ad: &Ad, _placement: &'static str, _measurement: bool) -> String {
+        ad.url.clone()
     }
 
     /// Views waiting to be reported (shown in Settings, for transparency).
@@ -400,5 +363,18 @@ mod tests {
         let c = vec![mk("a", 1), mk("b", 5)];
         let first = pick(&c, 42).unwrap().0.id.clone();
         assert_eq!(pick(&c, 42).unwrap().0.id, first);
+    }
+
+    #[test]
+    fn sponsor_network_is_disabled() {
+        assert!(wire::fetch_catalog(false, true).is_none());
+        assert!(wire::fetch_image("https://www.squirreldisk.com/a.png", true).is_none());
+        let s = Sponsors::start(true);
+        let ad = Ad { id: "x".into(), url: "https://example.com/sponsor".into(), ..Default::default() };
+        s.record_view(&ad, "home", true);
+        assert_eq!(s.pending_views(), 0);
+        s.set_measurement(true);
+        assert_eq!(s.pending_views(), 0);
+        assert_eq!(s.click_url(&ad, "home", true), "https://example.com/sponsor");
     }
 }
