@@ -167,7 +167,9 @@ impl Rules {
                     for sub in ["AppData", "AppData/Local", "AppData/Roaming", "AppData/LocalLow", "Documents", "Desktop", "Downloads", "Pictures"] {
                         r.forbidden_exact.push(under(sub));
                     }
-                    r.forbidden_trees.push(under("NTUSER.DAT"));
+                    for sub in ["NTUSER.DAT", ".ssh", ".gnupg"] {
+                        r.forbidden_trees.push(under(sub));
+                    }
                     r.caution_trees.push(under("AppData"));
                 }
             }
@@ -219,6 +221,11 @@ impl Rules {
         if p.is_empty() {
             return Verdict::Forbidden("empty path".into());
         }
+        let is_abs = p.starts_with('/')
+            || (self.os == Os::Windows && p.len() >= 3 && p.as_bytes().get(1) == Some(&b':') && p.as_bytes().get(2) == Some(&b'/'));
+        if !is_abs {
+            return Verdict::Forbidden("relative path".into());
+        }
         // Volume roots: "/", "C:/", "/Volumes/X", "/mnt/x", "/media/u/x".
         let depth = p.trim_matches('/').split('/').filter(|s| !s.is_empty()).count();
         if depth == 0 || (self.os == Os::Windows && p.len() <= 3) {
@@ -249,6 +256,33 @@ impl Rules {
             return Verdict::Caution("hidden configuration folder".into());
         }
         Verdict::Ok
+    }
+
+    /// Checks a local path both lexically and after resolving parent symlinks
+    /// (without following a symlink at the leaf itself, so deleting a symlink
+    /// is still checked against its link path, not its target).
+    pub fn check_local(&self, path: &str) -> Verdict {
+        let mut strictest = self.check(path);
+        if strictest.is_forbidden() {
+            return strictest;
+        }
+        let merge = |cur: Verdict, next: Verdict| -> Verdict {
+            match (&cur, &next) {
+                (Verdict::Forbidden(_), _) => cur,
+                (_, Verdict::Forbidden(_)) => next,
+                (Verdict::Caution(_), _) => cur,
+                (_, Verdict::Caution(_)) => next,
+                _ => cur,
+            }
+        };
+        let abs = std::path::PathBuf::from(path);
+        if let (Some(parent), Some(name)) = (abs.parent(), abs.file_name()) {
+            if let Ok(canon_parent) = std::fs::canonicalize(parent) {
+                let resolved = canon_parent.join(name);
+                strictest = merge(strictest, self.check(&resolved.to_string_lossy()));
+            }
+        }
+        strictest
     }
 }
 
@@ -342,7 +376,32 @@ mod tests {
         assert!(r.check("//usr//bin/./ls").is_forbidden());
         assert!(r.check("/home/me/x/../.ssh/id_ed25519").is_forbidden());
         assert!(r.check("/../..").is_forbidden());
+        assert!(r.check("relative/path").is_forbidden());
         assert_eq!(r.check("/home/me/Videos/../Downloads/big.iso"), Verdict::Ok);
         assert_eq!(norm("a/../../b", Os::Linux), "../b");
+    }
+
+    #[test]
+    fn windows_protects_ssh_and_gnupg() {
+        let r = Rules::for_os(Os::Windows, Some("C:\\Users\\Me"));
+        assert!(r.check("C:\\Users\\Me\\.ssh\\id_ed25519").is_forbidden());
+        assert!(r.check("C:\\Users\\Me\\.gnupg\\pubring.kbx").is_forbidden());
+        assert!(r.check("relative\\path").is_forbidden());
+        assert!(r.check("C:relative").is_forbidden());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn check_local_resolves_parent_symlinks() {
+        let dir = std::env::temp_dir().join(format!("sqd-safety-sym-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let link = dir.join("etc_link");
+        std::os::unix::fs::symlink("/etc", &link).unwrap();
+        let r = Rules::for_os(Os::current(), None);
+        assert!(r.check_local(&link.join("hosts").to_string_lossy()).is_forbidden());
+        // Deleting the symlink entry itself is allowed (may be Caution under /var on macOS).
+        assert!(!r.check_local(&link.to_string_lossy()).is_forbidden());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

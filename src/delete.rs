@@ -133,7 +133,7 @@ fn run(items: &[Item], mode: &Mode, source: &Source, root: &str, p: &DeleteProgr
     let rules = match source {
         Source::Local => Rules::current(),
         Source::Ssh { host } => {
-            let home = run_ssh(host, "echo $HOME").ok().map(|h| h.trim().to_string());
+            let home = run_ssh(host, "echo $HOME").ok().map(|h| h.trim().to_string()).filter(|h| !h.is_empty());
             Rules::for_os(Os::Linux, home.as_deref())
         }
         Source::Rclone { .. } | Source::Demo => Rules::for_os(Os::Linux, None),
@@ -157,7 +157,8 @@ fn run(items: &[Item], mode: &Mode, source: &Source, root: &str, p: &DeleteProgr
         p.set_current(&item.path);
         // Re-check right before acting: the rules are the last line of defence.
         if !matches!(source, Source::Rclone { .. }) {
-            if let Verdict::Forbidden(why) = rules.check(&item.path) {
+            let verdict = if source.is_local() { rules.check_local(&item.path) } else { rules.check(&item.path) };
+            if let Verdict::Forbidden(why) = verdict {
                 p.err(format!("{}: refused, {why}", item.path));
                 continue;
             }
@@ -270,11 +271,11 @@ pub fn remove_all(path: &Path, p: &DeleteProgress) -> Result<(), String> {
     } else {
         let size = crate::scan::platform::info(&md, path).alloc;
         if let Err(e) = std::fs::remove_file(path) {
-            // Windows refuses to delete read-only files.
+            // Windows refuses to delete read-only files. Never touch symlink targets.
             #[allow(clippy::permissions_set_readonly_false)]
             {
                 let mut perm = md.permissions();
-                if perm.readonly() {
+                if !md.file_type().is_symlink() && perm.readonly() {
                     perm.set_readonly(false);
                     let _ = std::fs::set_permissions(path, perm);
                     std::fs::remove_file(path).map_err(|e| format!("{}: {e}", path.display()))?;
@@ -309,9 +310,18 @@ struct Xoshiro([u64; 4]);
 impl Xoshiro {
     fn from_os() -> Self {
         let mut seed = [0u8; 32];
-        let from_os = std::fs::File::open("/dev/urandom").and_then(|mut f| std::io::Read::read_exact(&mut f, &mut seed));
-        if from_os.is_err() {
-            // Windows (or no /dev/urandom): mix time, pid and addresses.
+        #[cfg(unix)]
+        let ok = std::fs::File::open("/dev/urandom").and_then(|mut f| std::io::Read::read_exact(&mut f, &mut seed)).is_ok();
+        #[cfg(windows)]
+        let ok = {
+            use windows_sys::Win32::Security::Cryptography::{BCryptGenRandom, BCRYPT_USE_SYSTEM_PREFERRED_RNG};
+            // SAFETY: seed is a valid mutable 32-byte buffer; null handle selects system RNG.
+            unsafe { BCryptGenRandom(std::ptr::null_mut(), seed.as_mut_ptr(), seed.len() as u32, BCRYPT_USE_SYSTEM_PREFERRED_RNG) == 0 }
+        };
+        #[cfg(not(any(unix, windows)))]
+        let ok = false;
+        if !ok {
+            // Last-resort fallback: mix time, pid and stack address.
             let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
             let mix = [t as u64, (t >> 64) as u64 ^ std::process::id() as u64, &seed as *const _ as u64, 0x9E37_79B9_7F4A_7C15];
             for (i, m) in mix.iter().enumerate() {
@@ -343,24 +353,51 @@ impl Xoshiro {
     }
 }
 
+fn open_no_follow(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    opts.open(path)
+}
+
+fn is_regular_non_symlink(md: &std::fs::Metadata) -> bool {
+    md.is_file() && !md.file_type().is_symlink()
+}
+
 /// Overwrites the whole content of `path` with the DoD passes.
 /// `on_pass` is called after each pass has been flushed to disk.
 fn overwrite_file(path: &Path, len: u64, cancel: &AtomicBool, mut on_pass: impl FnMut()) -> Result<(), String> {
     use std::io::{Seek, SeekFrom, Write};
-    let open = || std::fs::OpenOptions::new().write(true).open(path);
-    let mut f = match open() {
+    let mut f = match open_no_follow(path) {
         Ok(f) => f,
-        Err(_) => {
-            // read-only files (Windows attribute / unix mode): allow writing first
-            if let Ok(md) = std::fs::metadata(path) {
-                let mut perm = md.permissions();
-                #[allow(clippy::permissions_set_readonly_false)]
-                perm.set_readonly(false);
-                let _ = std::fs::set_permissions(path, perm);
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+            // read-only files (Windows attribute / unix mode): allow writing first,
+            // but never change permissions on a symlink.
+            if let Ok(md) = std::fs::symlink_metadata(path) {
+                if md.is_file() && !md.file_type().is_symlink() {
+                    let mut perm = md.permissions();
+                    #[allow(clippy::permissions_set_readonly_false)]
+                    perm.set_readonly(false);
+                    let _ = std::fs::set_permissions(path, perm);
+                }
             }
-            open().map_err(|e| format!("{}: {e}", path.display()))?
+            open_no_follow(path).map_err(|e| format!("{}: {e}", path.display()))?
         }
+        Err(e) => return Err(format!("{}: {e}", path.display())),
     };
+    if !f.metadata().map(|m| is_regular_non_symlink(&m)).map_err(|e| format!("{}: {e}", path.display()))? {
+        return Err(format!("{}: not a regular file", path.display()));
+    }
     let mut buf = vec![0u8; 1 << 20];
     let mut rng = Xoshiro::from_os();
     for pass in 0..OVERWRITE_PASSES {
@@ -411,9 +448,11 @@ fn shred_file(path: &Path, md: &std::fs::Metadata, p: &DeleteProgress) -> Result
     let mut rng = Xoshiro::from_os();
     let scrambled = path.with_file_name(format!("{:016x}", rng.next()));
     let target = if std::fs::rename(path, &scrambled).is_ok() { scrambled } else { path.to_path_buf() };
-    if let Ok(f) = std::fs::OpenOptions::new().write(true).open(&target) {
-        let _ = f.set_len(0);
-        let _ = f.sync_all();
+    if let Ok(f) = open_no_follow(&target) {
+        if f.metadata().is_ok_and(|m| is_regular_non_symlink(&m)) {
+            let _ = f.set_len(0);
+            let _ = f.sync_all();
+        }
     }
     std::fs::remove_file(&target).map_err(|e| format!("{}: {e}", path.display()))?;
     p.done_bytes.fetch_add(alloc.saturating_sub(credited), Ordering::Relaxed);
@@ -622,5 +661,19 @@ mod tests {
         wait(&p);
         assert_eq!(p.errors.lock().unwrap().len(), 1);
         assert!(p.completed.lock().unwrap().is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn secure_erase_does_not_overwrite_symlink_target() {
+        let base = fake_dir("secure-sym");
+        let keep = base.join("keep.txt");
+        let link = base.join("link.txt");
+        std::os::unix::fs::symlink(&keep, &link).unwrap();
+        let p = DeleteProgress::default();
+        remove_all_secure(&link, &p).unwrap();
+        assert!(!link.exists() && fs::symlink_metadata(&link).is_err());
+        assert_eq!(fs::read(&keep).unwrap(), b"keep me");
+        fs::remove_dir_all(&base).unwrap();
     }
 }
