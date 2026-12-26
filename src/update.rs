@@ -4,10 +4,10 @@
 //! `.exe` on Windows), as produced by `.github/workflows/release.yml`.
 //!
 //! On macOS the app inside `SquirrelDisk.app` installs [`MAC_APP_ASSET`]
-//! instead: the whole signed and notarized bundle, because replacing only the
-//! executable would break the bundle's signature. If that fails for any
-//! reason it falls back to the executable, as every version before 2.7.0 does
-//! (so those raw binaries must stay in every release).
+//! only: the whole signed and notarized bundle, verified against
+//! [`MAC_TEAM_ID`] and [`MAC_BUNDLE_ID`]. It never falls back to a raw
+//! executable, so a bundle verification failure cannot be bypassed (raw
+//! binaries remain published for updaters before 2.7.0).
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -25,6 +25,63 @@ pub const MAC_TEAM_ID: &str = "36V573BD55";
 /// The bundle identifier, also the signing identifier of the raw macOS binaries.
 #[cfg(target_os = "macos")]
 pub const MAC_BUNDLE_ID: &str = "com.squirreldisk.app";
+
+/// Minimum plausible size for an update download (1 MB).
+const MIN_DOWNLOAD_BYTES: u64 = 1_000_000;
+/// Maximum size allowed for an update download (256 MiB).
+const MAX_DOWNLOAD_BYTES: u64 = 256 << 20;
+
+/// Returns whether `url` is a safe HTTPS GitHub release download URL for this repository.
+/// Note: GitHub redirects release downloads to its CDN (`objects.githubusercontent.com`);
+/// `http_agent` enforces `https_only(true)` across redirects.
+pub fn valid_release_url(url: &str) -> bool {
+    let prefix = format!("https://github.com/{GITHUB_REPO}/releases/download/");
+    url.starts_with(&prefix)
+        && url.len() > prefix.len()
+        && !url.contains("..")
+        && !url.to_ascii_lowercase().contains("%2e")
+        && !url.chars().any(|c| c.is_whitespace() || c.is_control() || matches!(c, '\\' | '"' | '<' | '>'))
+}
+
+fn http_agent() -> ureq::Agent {
+    ureq::Agent::config_builder()
+        .https_only(true)
+        .timeout_connect(Some(std::time::Duration::from_secs(15)))
+        .timeout_recv_response(Some(std::time::Duration::from_secs(30)))
+        .timeout_global(Some(std::time::Duration::from_secs(600)))
+        .user_agent(concat!("SquirrelDisk/", env!("CARGO_PKG_VERSION")))
+        .build()
+        .into()
+}
+
+fn random_hex() -> Result<String, String> {
+    use ring::rand::{SecureRandom, SystemRandom};
+    use std::fmt::Write;
+    let mut bytes = [0u8; 8];
+    SystemRandom::new().fill(&mut bytes).map_err(|_| "random generator failed".to_string())?;
+    let mut s = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        let _ = write!(s, "{b:02x}");
+    }
+    Ok(s)
+}
+
+/// Creates a new uniquely named directory inside `temp_dir()` without following
+/// symlinks or reusing an existing directory (owner-only `0o700` on Unix; on
+/// Windows it relies on the user's temp directory ACL).
+fn create_private_dir(prefix: &str) -> Result<PathBuf, String> {
+    let dir = std::env::temp_dir().join(format!("{prefix}-{}-{}", std::process::id(), random_hex()?));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new().mode(0o700).create(&dir).map_err(|e| e.to_string())?;
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::create_dir(&dir).map_err(|e| e.to_string())?;
+    }
+    Ok(dir)
+}
 
 pub fn current_target() -> &'static str {
     if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
@@ -56,7 +113,11 @@ pub struct Release {
 impl Release {
     /// Whether this release has something this copy of the app can install.
     pub fn installable(&self) -> bool {
-        self.asset_url.is_some() || self.app_url.is_some()
+        if running_bundle().is_some() {
+            self.app_url.is_some()
+        } else {
+            self.asset_url.is_some()
+        }
     }
 }
 
@@ -204,8 +265,8 @@ impl Updater {
         std::thread::spawn(move || {
             let r = (|| -> Result<State, String> {
                 let url = format!("https://api.github.com/repos/{GITHUB_REPO}/releases/latest");
-                let mut resp = ureq::get(&url)
-                    .header("User-Agent", concat!("SquirrelDisk/", env!("CARGO_PKG_VERSION")))
+                let mut resp = http_agent()
+                    .get(&url)
                     .header("Accept", "application/vnd.github+json")
                     .call()
                     .map_err(|e| e.to_string())?;
@@ -214,6 +275,13 @@ impl Updater {
                     return Ok(State::UpToDate);
                 }
                 let want = format!("squirreldisk-{}", current_target());
+                let check_url = |u: &str| {
+                    let ok = valid_release_url(u);
+                    if !ok {
+                        crate::launchlog::line(&format!("update: rejected untrusted asset URL: {u}"));
+                    }
+                    ok
+                };
                 let asset = rel
                     .assets
                     .iter()
@@ -224,10 +292,12 @@ impl Updater {
                             a.name == want || a.name == format!("{want}.exe")
                         }
                     })
-                    .map(|a| a.browser_download_url.clone());
+                    .map(|a| a.browser_download_url.clone())
+                    .filter(|u| check_url(u));
                 let app = running_bundle()
                     .and_then(|_| rel.assets.iter().find(|a| a.name == MAC_APP_ASSET))
-                    .map(|a| a.browser_download_url.clone());
+                    .map(|a| a.browser_download_url.clone())
+                    .filter(|u| check_url(u));
                 Ok(State::Available(Release {
                     version: rel.tag_name.trim_start_matches('v').to_string(),
                     notes: rel.body,
@@ -249,22 +319,21 @@ impl Updater {
             return;
         }
         let (st, dl, total) = (self.state.clone(), self.downloaded.clone(), self.total.clone());
+        dl.store(0, Ordering::Relaxed);
+        total.store(0, Ordering::Relaxed);
         *st.lock().unwrap() = State::Downloading;
         std::thread::spawn(move || {
-            let mut r = Err("no build for this platform in the release".to_string());
-            if let (Some(url), Some(bundle)) = (&rel.app_url, running_bundle()) {
-                r = install_bundle(url, &bundle, &rel.version, &dl, &total, &ctx);
-                if let Err(e) = &r {
-                    crate::launchlog::line(&format!("update: installing the app failed ({e}), trying the executable"));
+            let r = if let Some(bundle) = running_bundle() {
+                match &rel.app_url {
+                    Some(url) => install_bundle(url, &bundle, &rel.version, &dl, &total, &ctx),
+                    None => Err("release has no signed macOS app bundle (refusing unsigned fallback)".to_string()),
                 }
-            }
-            if r.is_err() {
-                if let Some(url) = &rel.asset_url {
-                    dl.store(0, Ordering::Relaxed);
-                    total.store(0, Ordering::Relaxed);
-                    r = install_executable(url, &dl, &total, &ctx);
+            } else {
+                match &rel.asset_url {
+                    Some(url) => install_executable(url, &dl, &total, &ctx),
+                    None => Err("no build for this platform in the release".to_string()),
                 }
-            }
+            };
             *st.lock().unwrap() = match r {
                 Ok(()) => State::Ready(rel.version.clone()),
                 Err(e) => State::Failed(e),
@@ -274,27 +343,44 @@ impl Updater {
     }
 }
 
-/// Downloads `url` to `dest`, counting progress in `dl` and `total`.
+/// Downloads `url` to a new file at `dest` (fails if `dest` already exists),
+/// counting progress in `dl` and `total`.
 fn download(url: &str, dest: &Path, dl: &AtomicU64, total: &AtomicU64, ctx: &eframe::egui::Context) -> Result<(), String> {
-    let resp = ureq::get(url)
-        .header("User-Agent", concat!("SquirrelDisk/", env!("CARGO_PKG_VERSION")))
-        .call()
-        .map_err(|e| e.to_string())?;
-    total.store(resp.body().content_length().unwrap_or(0), Ordering::Relaxed);
+    if !valid_release_url(url) {
+        return Err("untrusted download URL".into());
+    }
+    let resp = http_agent().get(url).call().map_err(|e| e.to_string())?;
+    let content_len = resp.body().content_length().unwrap_or(0);
+    if content_len > MAX_DOWNLOAD_BYTES {
+        return Err("the update is too large to download".into());
+    }
+    total.store(content_len, Ordering::Relaxed);
     let mut reader = resp.into_body().into_reader();
-    let mut f = std::fs::File::create(dest).map_err(|e| e.to_string())?;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o700);
+    }
+    let mut f = opts.open(dest).map_err(|e| e.to_string())?;
     let mut buf = vec![0u8; 64 * 1024];
+    let mut written = 0u64;
     loop {
         let n = reader.read(&mut buf).map_err(|e| e.to_string())?;
         if n == 0 {
             break;
+        }
+        written = written.saturating_add(n as u64);
+        if written > MAX_DOWNLOAD_BYTES {
+            return Err("the update exceeded the download size limit".into());
         }
         std::io::Write::write_all(&mut f, &buf[..n]).map_err(|e| e.to_string())?;
         dl.fetch_add(n as u64, Ordering::Relaxed);
         ctx.request_repaint();
     }
     drop(f);
-    if std::fs::metadata(dest).map(|m| m.len()).unwrap_or(0) < 1_000_000 {
+    if written < MIN_DOWNLOAD_BYTES {
         return Err("downloaded file looks broken".into());
     }
     Ok(())
@@ -303,44 +389,55 @@ fn download(url: &str, dest: &Path, dl: &AtomicU64, total: &AtomicU64, ctx: &efr
 /// Replaces the running executable (or the AppImage) with the one at `url`.
 fn install_executable(url: &str, dl: &AtomicU64, total: &AtomicU64, ctx: &eframe::egui::Context) -> Result<(), String> {
     let appimage = appimage_path();
-    // Download next to the AppImage so the final rename is atomic.
-    let tmp = match &appimage {
-        Some(p) => p.with_file_name(format!(".squirreldisk-update-{}.AppImage", std::process::id())),
-        None => std::env::temp_dir().join(format!("squirreldisk-update-{}", std::process::id())),
-    };
-    if let Err(e) = download(url, &tmp, dl, total, ctx) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e);
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755));
-    }
-    match &appimage {
-        Some(target) => {
-            if let Err(e) = std::fs::rename(&tmp, target) {
-                let _ = std::fs::remove_file(&tmp);
-                return Err(format!("can't replace {}: {e}", target.display()));
-            }
-        }
-        None => {
-            let r = self_replace::self_replace(&tmp).map_err(|e| e.to_string());
+    if let Some(target) = &appimage {
+        // Download next to the AppImage so the final rename is atomic.
+        let tmp = target.with_file_name(format!(".squirreldisk-update-{}-{}.AppImage", std::process::id(), random_hex()?));
+        if let Err(e) = download(url, &tmp, dl, total, ctx) {
             let _ = std::fs::remove_file(&tmp);
-            r?;
+            return Err(e);
         }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755));
+        }
+        if let Err(e) = std::fs::rename(&tmp, target) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(format!("can't replace {}: {e}", target.display()));
+        }
+        return Ok(());
     }
-    Ok(())
+    let work = create_private_dir("squirreldisk-update")?;
+    let r = (|| {
+        let tmp = work.join("squirreldisk");
+        download(url, &tmp, dl, total, ctx)?;
+        #[cfg(target_os = "macos")]
+        check_binary(&tmp)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755));
+        }
+        self_replace::self_replace(&tmp).map_err(|e| e.to_string())
+    })();
+    let _ = std::fs::remove_dir_all(&work);
+    r
 }
 
 /// The `SquirrelDisk.app` this executable runs from, if any (macOS).
+/// Cached for the process lifetime because `Release::installable` checks it from the UI thread.
 pub fn running_bundle() -> Option<PathBuf> {
-    if !cfg!(target_os = "macos") {
-        return None;
-    }
-    let exe = std::env::current_exe().ok()?.canonicalize().ok()?;
-    let contents = exe.parent().filter(|p| p.ends_with("MacOS"))?.parent().filter(|p| p.ends_with("Contents"))?;
-    contents.parent().filter(|p| p.extension().is_some_and(|e| e == "app")).map(Path::to_path_buf)
+    static BUNDLE: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+    BUNDLE
+        .get_or_init(|| {
+            if !cfg!(target_os = "macos") {
+                return None;
+            }
+            let exe = std::env::current_exe().ok()?.canonicalize().ok()?;
+            let contents = exe.parent().filter(|p| p.ends_with("MacOS"))?.parent().filter(|p| p.ends_with("Contents"))?;
+            contents.parent().filter(|p| p.extension().is_some_and(|e| e == "app")).map(Path::to_path_buf)
+        })
+        .clone()
 }
 
 /// Downloads the zipped app at `url`, checks it is SquirrelDisk `version`
@@ -348,9 +445,7 @@ pub fn running_bundle() -> Option<PathBuf> {
 /// installed app is left as it was.
 #[cfg(target_os = "macos")]
 fn install_bundle(url: &str, bundle: &Path, version: &str, dl: &AtomicU64, total: &AtomicU64, ctx: &eframe::egui::Context) -> Result<(), String> {
-    let work = std::env::temp_dir().join(format!("squirreldisk-update-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&work);
-    std::fs::create_dir_all(&work).map_err(|e| e.to_string())?;
+    let work = create_private_dir("squirreldisk-update")?;
     let r = (|| {
         let zip = work.join("app.zip");
         download(url, &zip, dl, total, ctx)?;
@@ -381,6 +476,32 @@ fn run(tool: &str, args: &[&std::ffi::OsStr]) -> Result<String, String> {
     }
 }
 
+/// Verifies that a macOS bundle or binary has a valid code signature from
+/// [`MAC_TEAM_ID`] with identifier [`MAC_BUNDLE_ID`].
+#[cfg(target_os = "macos")]
+fn verify_signed(path: &Path, deep: bool, what: &str) -> Result<(), String> {
+    let mut args: Vec<&std::ffi::OsStr> = vec!["--verify".as_ref()];
+    if deep {
+        args.push("--deep".as_ref());
+    }
+    args.push("--strict".as_ref());
+    args.push(path.as_os_str());
+    run("/usr/bin/codesign", &args)?;
+    let info = run("/usr/bin/codesign", &["-dv".as_ref(), path.as_os_str()])?;
+    let team = format!("TeamIdentifier={MAC_TEAM_ID}");
+    let id = format!("Identifier={MAC_BUNDLE_ID}");
+    if !info.lines().any(|l| l == team) || !info.lines().any(|l| l == id) {
+        return Err(format!("the downloaded {what} isn't signed by SquirrelDisk"));
+    }
+    Ok(())
+}
+
+/// Checks that a bare macOS executable is validly signed by [`MAC_TEAM_ID`].
+#[cfg(target_os = "macos")]
+fn check_binary(bin: &Path) -> Result<(), String> {
+    verify_signed(bin, false, "binary")
+}
+
 /// Checks that `app` is a complete SquirrelDisk `version`, validly signed by
 /// [`MAC_TEAM_ID`].
 #[cfg(target_os = "macos")]
@@ -388,17 +509,16 @@ fn check_app(app: &Path, version: &str) -> Result<(), String> {
     if !app.join("Contents/MacOS/SquirrelDisk").is_file() {
         return Err("the downloaded app is incomplete".into());
     }
-    run("/usr/bin/codesign", &["--verify".as_ref(), "--deep".as_ref(), "--strict".as_ref(), app.as_os_str()])?;
-    let info = run("/usr/bin/codesign", &["-dv".as_ref(), app.as_os_str()])?;
-    if !info.lines().any(|l| l == format!("TeamIdentifier={MAC_TEAM_ID}")) || !info.lines().any(|l| l == format!("Identifier={MAC_BUNDLE_ID}")) {
-        return Err("the downloaded app isn't signed by SquirrelDisk".into());
-    }
+    verify_signed(app, true, "app")?;
     let plist = app.join("Contents/Info.plist");
     let out = std::process::Command::new("/usr/bin/plutil")
         .args(["-extract", "CFBundleShortVersionString", "raw"])
         .arg(&plist)
         .output()
         .map_err(|e| e.to_string())?;
+    if !out.status.success() {
+        return Err(format!("plutil failed: {}", String::from_utf8_lossy(&out.stderr).trim()));
+    }
     let found = String::from_utf8_lossy(&out.stdout).trim().to_string();
     if found != version {
         return Err(format!("the downloaded app is version {found}, not {version}"));
@@ -497,6 +617,47 @@ mod tests {
         assert!(super::is_newer("2.10.0", "2.9.0"));
         assert!(!super::is_newer("2.0.0", "2.0.0"));
         assert!(!super::is_newer("1.9", "2.0.0"));
+    }
+
+    #[test]
+    fn release_url_validation() {
+        let base = format!("https://github.com/{}/releases/download/v2.7.1/", super::GITHUB_REPO);
+        assert!(super::valid_release_url(&format!("{base}SquirrelDisk-macOS-app.zip")));
+        assert!(!super::valid_release_url(&format!("http://github.com/{}/releases/download/v2.7.1/a.zip", super::GITHUB_REPO)));
+        assert!(!super::valid_release_url("https://github.com/evil/repo/releases/download/v1.0/a.zip"));
+        assert!(!super::valid_release_url("https://evil.example/SquirrelDisk.zip"));
+        assert!(!super::valid_release_url(&format!("{base}../evil.zip")));
+        assert!(!super::valid_release_url(&format!("{base}%2e%2e/evil.zip")));
+        assert!(!super::valid_release_url(&format!("{base}%2E./evil.zip")));
+        assert!(!super::valid_release_url(&format!("{base}bad\r\nfile.zip")));
+        assert!(!super::valid_release_url(&format!("HTTPS://GITHUB.COM/{}/releases/download/v2.7.1/a.zip", super::GITHUB_REPO)));
+        assert!(!super::valid_release_url(&format!("{base}bad file.zip")));
+        assert!(!super::valid_release_url(&format!("{base}bad\"file.zip")));
+        assert!(!super::valid_release_url(&base));
+    }
+
+    #[test]
+    fn random_hex_is_unique_lowercase_hex() {
+        let a = super::random_hex().unwrap();
+        let b = super::random_hex().unwrap();
+        assert_eq!(a.len(), 16);
+        assert!(a.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
+        assert_ne!(a, b);
+    }
+
+    #[test]
+    fn private_dir_is_unique_and_restricted() {
+        let a = super::create_private_dir("sqd-upd-test").unwrap();
+        let b = super::create_private_dir("sqd-upd-test").unwrap();
+        assert_ne!(a, b);
+        assert!(a.is_dir() && b.is_dir());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&a).unwrap().permissions().mode() & 0o777, 0o700);
+        }
+        let _ = std::fs::remove_dir_all(&a);
+        let _ = std::fs::remove_dir_all(&b);
     }
 
     #[cfg(target_os = "macos")]
