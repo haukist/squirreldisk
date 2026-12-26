@@ -293,20 +293,7 @@ pub fn remove_all(path: &Path, p: &DeleteProgress) -> Result<(), String> {
         std::fs::remove_dir(path).map_err(|e| format!("{}: {e}", path.display()))
     } else {
         let size = crate::scan::platform::info(&md, path).alloc;
-        if let Err(e) = std::fs::remove_file(path) {
-            // Windows refuses to delete read-only files. Never touch symlink targets.
-            #[allow(clippy::permissions_set_readonly_false)]
-            {
-                let mut perm = md.permissions();
-                if !md.file_type().is_symlink() && perm.readonly() {
-                    perm.set_readonly(false);
-                    let _ = std::fs::set_permissions(path, perm);
-                    std::fs::remove_file(path).map_err(|e| format!("{}: {e}", path.display()))?;
-                } else {
-                    return Err(format!("{}: {e}", path.display()));
-                }
-            }
-        }
+        unlink_file_clearing_readonly(path, &md)?;
         p.done_bytes.fetch_add(size, Ordering::Relaxed);
         Ok(())
     }
@@ -448,19 +435,71 @@ fn overwrite_file(path: &Path, len: u64, cancel: &AtomicBool, mut on_pass: impl 
     Ok(())
 }
 
-fn shred_file(path: &Path, md: &std::fs::Metadata, p: &DeleteProgress) -> Result<(), String> {
-    let alloc = crate::scan::platform::info(md, path).alloc;
-    // A file with other hard links is shared: overwriting it would destroy
-    // the data seen through the other names too, so just unlink it.
+/// Returns true when the file has more than one hard link (meaning overwriting
+/// or truncating it would destroy data still referenced through another path).
+fn has_other_hardlinks(path: &Path, md: &std::fs::Metadata) -> bool {
     #[cfg(unix)]
-    let shared = {
+    {
+        let _ = path;
         use std::os::unix::fs::MetadataExt;
         md.nlink() > 1
-    };
-    #[cfg(not(unix))]
-    let shared = false;
+    }
+    #[cfg(windows)]
+    {
+        let _ = md;
+        use std::os::windows::fs::OpenOptionsExt;
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::{GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES};
+        let Ok(f) = std::fs::OpenOptions::new()
+            .access_mode(FILE_READ_ATTRIBUTES)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)
+        else {
+            // Fail safe: if link count cannot be checked, avoid overwriting/truncating.
+            return true;
+        };
+        // SAFETY: BY_HANDLE_FILE_INFORMATION is a plain C struct where all-zero is valid.
+        let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: valid handle owned by `f` and properly aligned output struct.
+        let ok = unsafe { GetFileInformationByHandle(f.as_raw_handle() as _, &mut info) };
+        if ok == 0 { true } else { info.nNumberOfLinks > 1 }
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (path, md);
+        false
+    }
+}
+
+fn unlink_file_clearing_readonly(path: &Path, md: &std::fs::Metadata) -> Result<(), String> {
+    if let Err(e) = std::fs::remove_file(path) {
+        // Windows refuses to delete read-only files. Never touch symlink targets.
+        #[allow(clippy::permissions_set_readonly_false)]
+        {
+            let mut perm = md.permissions();
+            if !md.file_type().is_symlink() && perm.readonly() {
+                perm.set_readonly(false);
+                let _ = std::fs::set_permissions(path, perm);
+                std::fs::remove_file(path).map_err(|e| format!("{}: {e}", path.display()))?;
+            } else {
+                return Err(format!("{}: {e}", path.display()));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn shred_file(path: &Path, md: &std::fs::Metadata, p: &DeleteProgress) -> Result<(), String> {
+    let alloc = crate::scan::platform::info(md, path).alloc;
+    // A file with other hard links is shared: overwriting OR truncating it
+    // would destroy the data seen through the other names too, so just unlink it.
+    if has_other_hardlinks(path, md) {
+        unlink_file_clearing_readonly(path, md)?;
+        p.done_bytes.fetch_add(alloc, Ordering::Relaxed);
+        return Ok(());
+    }
     let mut credited = 0u64;
-    if md.len() > 0 && !shared {
+    if md.len() > 0 {
         overwrite_file(path, md.len(), &p.cancel, || {
             let step = alloc / OVERWRITE_PASSES as u64;
             p.done_bytes.fetch_add(step, Ordering::Relaxed);
@@ -687,6 +726,22 @@ mod tests {
         wait(&p);
         assert_eq!(p.errors.lock().unwrap().len(), 1);
         assert!(p.completed.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn secure_erase_preserves_other_hardlink() {
+        let base = fake_dir("secure-hl");
+        let a = base.join("a.txt");
+        let b = base.join("b.txt");
+        let content = b"shared hardlink payload".repeat(200);
+        fs::write(&a, &content).unwrap();
+        fs::hard_link(&a, &b).unwrap();
+        let p = DeleteProgress::default();
+        remove_all_secure(&a, &p).unwrap();
+        assert!(!a.exists());
+        assert!(b.exists());
+        assert_eq!(fs::read(&b).unwrap(), content);
+        fs::remove_dir_all(&base).unwrap();
     }
 
     #[cfg(unix)]
