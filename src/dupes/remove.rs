@@ -146,8 +146,11 @@ fn remove(t: &Target, permanent: bool) -> Result<(), String> {
             Ok(())
         }
         Location::Rclone => {
+            if !crate::rclone::valid_remote_path(&t.path) {
+                return Err("invalid remote path".into());
+            }
             let st = crate::rclone::command()
-                .args(["deletefile", &t.path])
+                .args(["deletefile", "--", &t.path])
                 .stdin(Stdio::null())
                 .stderr(Stdio::null())
                 .status()

@@ -40,12 +40,47 @@ pub fn is_auth_error(e: &str) -> bool {
     e.contains("permission denied") || e.contains("passphrase") || e.contains("too many authentication failures")
 }
 
+/// Returns whether `host` is safe to pass to `ssh` / `scp` (rejects leading
+/// `-`, whitespace, and control characters that could inject options).
+pub fn valid_ssh_host(host: &str) -> bool {
+    !host.is_empty() && !host.starts_with('-') && !host.chars().any(|c| c.is_whitespace() || c.is_control())
+}
+
+/// Returns a private (`0o700`, owned by the current user) directory for SSH
+/// `ControlMaster` sockets, or `None` if one cannot be verified safely.
+#[cfg(unix)]
+fn ssh_control_dir() -> Option<std::path::PathBuf> {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    let euid = unsafe { libc::geteuid() };
+    let candidate = std::env::var_os("XDG_RUNTIME_DIR")
+        .map(std::path::PathBuf::from)
+        .filter(|p| p.is_absolute() && p.as_os_str().len() <= 50)
+        .map(|p| p.join("sqd-ssh"))
+        .unwrap_or_else(|| std::path::PathBuf::from(format!("/tmp/sqd-ssh-{euid}")));
+    let _ = std::fs::DirBuilder::new().mode(0o700).create(&candidate);
+    let md = std::fs::symlink_metadata(&candidate).ok()?;
+    if md.file_type().is_symlink() || !md.is_dir() || md.uid() != euid {
+        return None;
+    }
+    if md.mode() & 0o777 != 0o700 {
+        std::fs::set_permissions(&candidate, std::fs::Permissions::from_mode(0o700)).ok()?;
+        let md = std::fs::symlink_metadata(&candidate).ok()?;
+        if md.file_type().is_symlink() || !md.is_dir() || md.uid() != euid || md.mode() & 0o777 != 0o700 {
+            return None;
+        }
+    }
+    Some(candidate)
+}
+
 /// Common options for ssh/scp: connection sharing (authenticate once, reuse for
 /// every later command) and, when the user gave us a secret, askpass.
 pub fn apply_ssh_options(c: &mut Command, host: &str) {
     c.args(["-o", "ConnectTimeout=12", "-o", "StrictHostKeyChecking=accept-new"]);
     #[cfg(unix)]
-    c.args(["-o", "ControlMaster=auto", "-o", "ControlPath=/tmp/sqd-ssh-%C", "-o", "ControlPersist=600"]);
+    if let Some(dir) = ssh_control_dir() {
+        c.args(["-o", "ControlMaster=auto", "-o", &format!("ControlPath={}/c-%C", dir.display()), "-o", "ControlPersist=600"]);
+    }
     let secret = secrets().lock().unwrap().get(host).cloned();
     match secret {
         Some(secret) => {
@@ -67,7 +102,7 @@ pub fn apply_ssh_options(c: &mut Command, host: &str) {
 pub fn ssh_command(host: &str) -> Command {
     let mut c = Command::new("ssh");
     apply_ssh_options(&mut c, host);
-    c.args(["-C", host]);
+    c.args(["-C", "--", host]);
     c
 }
 
@@ -81,6 +116,9 @@ pub fn hide_console(c: &mut Command) {
 }
 
 pub fn run_ssh(host: &str, script: &str) -> Result<String, String> {
+    if !valid_ssh_host(host) {
+        return Err("invalid SSH host".into());
+    }
     let out = ssh_command(host).arg(script).stdin(Stdio::null()).output().map_err(|e| format!("cannot run ssh: {e}"))?;
     if !out.status.success() && out.stdout.is_empty() {
         let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
@@ -151,7 +189,8 @@ pub(crate) fn prepare_ssh(host: &str, progress: &Progress) -> Result<Method, Str
                 target
             );
             let script = format!(
-                "mkdir -p {AGENT_DIR} && curl -fsSL {url} -o {agent}.tmp && chmod +x {agent}.tmp && {agent}.tmp --agent version >/dev/null && mv {agent}.tmp {agent} && echo OK"
+                "umask 077 && mkdir -p {AGENT_DIR} && tmp=$(mktemp {AGENT_DIR}/.agent.XXXXXX) && (curl --proto '=https' --tlsv1.2 -fsSL {} -o \"$tmp\" && chmod 700 \"$tmp\" && \"$tmp\" --agent version >/dev/null && mv -f \"$tmp\" {agent} && echo OK) || {{ rm -f \"$tmp\"; exit 1; }}",
+                sh_quote(&url)
             );
             if run_ssh(host, &script).map(|o| o.contains("OK")).unwrap_or(false) {
                 return Ok(Method::Agent);
@@ -173,10 +212,13 @@ pub(crate) fn prepare_ssh(host: &str, progress: &Progress) -> Result<Method, Str
 }
 
 fn upload_self(host: &str) -> Result<(), String> {
+    if !valid_ssh_host(host) {
+        return Err("invalid SSH host".into());
+    }
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let agent = agent_path();
     let script = format!(
-        "mkdir -p {AGENT_DIR} && cat > {agent}.tmp && chmod +x {agent}.tmp && {agent}.tmp --agent version >/dev/null && mv {agent}.tmp {agent} && echo OK"
+        "umask 077 && mkdir -p {AGENT_DIR} && tmp=$(mktemp {AGENT_DIR}/.agent.XXXXXX) && (cat > \"$tmp\" && chmod 700 \"$tmp\" && \"$tmp\" --agent version >/dev/null && mv -f \"$tmp\" {agent} && echo OK) || {{ rm -f \"$tmp\"; exit 1; }}"
     );
     let mut child = ssh_command(host)
         .arg(script)
@@ -329,6 +371,9 @@ pub fn start_ssh(host: String, path: String) -> ScanHandle {
     let (t, p) = (tree.clone(), progress.clone());
     std::thread::spawn(move || {
         let res = (|| -> Result<(), String> {
+            if !valid_ssh_host(&host) {
+                return Err("invalid SSH host".into());
+            }
             let method = prepare_ssh(&host, &p)?;
             p.set_status("Scanning");
             let q = sh_quote(&path);
@@ -429,29 +474,33 @@ pub fn start_rclone(remote_path: String) -> ScanHandle {
     let (t, p) = (tree.clone(), progress.clone());
     std::thread::spawn(move || {
         p.set_status("Listing");
-        let mut c = crate::rclone::command();
-        let child = c
-            .args(["lsjson", "-R", "--files-only", "--fast-list", "--no-mimetype", "--no-modtime", &remote_path])
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .stdin(Stdio::null())
-            .spawn();
-        let res = match child {
-            Err(e) => Err(format!("cannot run rclone: {e}")),
-            Ok(child) => {
-                let mut b = PathTreeBuilder::new(0, 256 * 1024);
-                pump_lines(child, &t, &p, |tr, l, pr| {
-                    let l = l.trim().trim_end_matches(',');
-                    if !l.starts_with('{') {
-                        return;
-                    }
-                    if let Ok(e) = serde_json::from_str::<LsEntry>(l) {
-                        let size = e.size.max(0) as u64;
-                        b.add_file(tr, &e.path, size);
-                        pr.files.fetch_add(1, Ordering::Relaxed);
-                        pr.bytes.fetch_add(size, Ordering::Relaxed);
-                    }
-                })
+        let res = if !crate::rclone::valid_remote_path(&remote_path) {
+            Err("invalid remote path".into())
+        } else {
+            let mut c = crate::rclone::command();
+            let child = c
+                .args(["lsjson", "-R", "--files-only", "--fast-list", "--no-mimetype", "--no-modtime", "--", &remote_path])
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .stdin(Stdio::null())
+                .spawn();
+            match child {
+                Err(e) => Err(format!("cannot run rclone: {e}")),
+                Ok(child) => {
+                    let mut b = PathTreeBuilder::new(0, 256 * 1024);
+                    pump_lines(child, &t, &p, |tr, l, pr| {
+                        let l = l.trim().trim_end_matches(',');
+                        if !l.starts_with('{') {
+                            return;
+                        }
+                        if let Ok(e) = serde_json::from_str::<LsEntry>(l) {
+                            let size = e.size.max(0) as u64;
+                            b.add_file(tr, &e.path, size);
+                            pr.files.fetch_add(1, Ordering::Relaxed);
+                            pr.bytes.fetch_add(size, Ordering::Relaxed);
+                        }
+                    })
+                }
             }
         };
         match res {
@@ -476,7 +525,7 @@ pub fn ssh_config_hosts() -> Vec<String> {
         let l = line.trim();
         if let Some(rest) = l.strip_prefix("Host ").or_else(|| l.strip_prefix("host ")) {
             for h in rest.split_whitespace() {
-                if !h.contains('*') && !h.contains('?') && !v.contains(&h.to_string()) {
+                if !h.contains('*') && !h.contains('?') && valid_ssh_host(h) && !v.contains(&h.to_string()) {
                     v.push(h.to_string());
                 }
             }
@@ -493,6 +542,16 @@ mod tests {
     fn quoting() {
         assert_eq!(sh_quote("a'b"), "'a'\\''b'");
         assert_eq!(unescape(&escape("a\tb\\c\nd")), "a\tb\\c\nd");
+    }
+
+    #[test]
+    fn ssh_host_validation() {
+        assert!(valid_ssh_host("user@host.example.com"));
+        assert!(valid_ssh_host("my-server"));
+        assert!(!valid_ssh_host(""));
+        assert!(!valid_ssh_host("-oProxyCommand=id"));
+        assert!(!valid_ssh_host("host name"));
+        assert!(!valid_ssh_host("host\nname"));
     }
 
     #[test]

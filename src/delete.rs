@@ -477,13 +477,16 @@ fn backup_to_folder(source: &Source, path: &str, dest: &Path, p: &DeleteProgress
         Source::Demo => Ok(()),
         Source::Local => copy_all(Path::new(path), dest, p),
         Source::Ssh { host } => {
+            if !crate::scan::remote::valid_ssh_host(host) {
+                return Err("invalid SSH host".into());
+            }
             if let Some(parent) = dest.parent() {
                 std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
             }
             let mut c = Command::new("scp");
             crate::scan::remote::apply_ssh_options(&mut c, host);
             let st = c
-                .args(["-r", "-p", "-q"])
+                .args(["-r", "-p", "-q", "--"])
                 .arg(format!("{host}:{}", sh_quote(path)))
                 .arg(dest)
                 .stdin(Stdio::null())
@@ -492,8 +495,11 @@ fn backup_to_folder(source: &Source, path: &str, dest: &Path, p: &DeleteProgress
             if st.success() { Ok(()) } else { Err("scp backup failed".into()) }
         }
         Source::Rclone { .. } => {
+            if !crate::rclone::valid_remote_path(path) {
+                return Err("invalid remote path".into());
+            }
             let mut c = crate::rclone::command();
-            let st = c.arg("copyto").arg(path).arg(dest).stdin(Stdio::null()).status().map_err(|e| e.to_string())?;
+            let st = c.args(["copyto", "--"]).arg(path).arg(dest).stdin(Stdio::null()).status().map_err(|e| e.to_string())?;
             if st.success() { Ok(()) } else { Err("rclone backup failed".into()) }
         }
     }
@@ -503,20 +509,26 @@ fn backup_rclone(source: &Source, path: &str, dest: &str) -> Result<(), String> 
     if !source.is_local() {
         return Err("cloud backup is only available for local files".into());
     }
+    if !crate::rclone::valid_remote_path(dest) {
+        return Err("invalid remote backup destination".into());
+    }
     let mut c = crate::rclone::command();
-    let st = c.arg("copyto").arg(path).arg(dest).stdin(Stdio::null()).status().map_err(|e| format!("cannot run rclone: {e}"))?;
+    let st = c.args(["copyto", "--"]).arg(path).arg(dest).stdin(Stdio::null()).status().map_err(|e| format!("cannot run rclone: {e}"))?;
     if st.success() { Ok(()) } else { Err("rclone upload failed".into()) }
 }
 
 fn rclone_delete(path: &str) -> Result<(), String> {
+    if !crate::rclone::valid_remote_path(path) {
+        return Err("invalid remote path".into());
+    }
     let mut c = crate::rclone::command();
     // `purge` handles directories, `deletefile` single objects.
-    let st = c.arg("purge").arg(path).stdin(Stdio::null()).stderr(Stdio::null()).status().map_err(|e| e.to_string())?;
+    let st = c.args(["purge", "--", path]).stdin(Stdio::null()).stderr(Stdio::null()).status().map_err(|e| e.to_string())?;
     if st.success() {
         return Ok(());
     }
     let mut c = crate::rclone::command();
-    let st = c.arg("deletefile").arg(path).stdin(Stdio::null()).status().map_err(|e| e.to_string())?;
+    let st = c.args(["deletefile", "--", path]).stdin(Stdio::null()).status().map_err(|e| e.to_string())?;
     if st.success() { Ok(()) } else { Err("rclone delete failed".into()) }
 }
 

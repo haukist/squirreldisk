@@ -693,7 +693,10 @@ fn list_place(place: usize, spec: &Spec, min_size: u64, inner: &Arc<Inner>, tx: 
 }
 
 fn list_ssh(place: usize, host: &str, path: &str, min_size: u64, inner: &Arc<Inner>, tx: &Sender<Msg>) -> Result<(), String> {
-    use crate::scan::remote::{agent_path, prepare_ssh, sh_quote, ssh_command, unescape, Method};
+    use crate::scan::remote::{agent_path, prepare_ssh, sh_quote, ssh_command, unescape, valid_ssh_host, Method};
+    if !valid_ssh_host(host) {
+        return Err("invalid SSH host".into());
+    }
     let progress = crate::scan::Progress::default();
     if !matches!(prepare_ssh(host, &progress)?, Method::Agent) {
         return Err("the server needs the SquirrelDisk agent, which could not be installed".into());
@@ -780,9 +783,12 @@ pub fn rclone_join(remote: &str, rel: &str) -> String {
 }
 
 fn list_rclone(place: usize, remote: &str, min_size: u64, inner: &Arc<Inner>, tx: &Sender<Msg>) -> Result<(), String> {
+    if !crate::rclone::valid_remote_path(remote) {
+        return Err("invalid remote path".into());
+    }
     let mut c = crate::rclone::command();
     let mut child = c
-        .args(["lsjson", "-R", "--files-only", "--fast-list", "--no-mimetype", "--hash", "--hash-type", "MD5", "--hash-type", "SHA-1", remote])
+        .args(["lsjson", "-R", "--files-only", "--fast-list", "--no-mimetype", "--hash", "--hash-type", "MD5", "--hash-type", "SHA-1", "--", remote])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .stdin(Stdio::null())
@@ -896,7 +902,10 @@ impl Drop for AgentConn {
 }
 
 fn ssh_hash(conn: &mut Option<AgentConn>, host: &str, job: &Job) -> Result<Vec<u8>, String> {
-    use crate::scan::remote::{agent_path, escape, ssh_command, unescape};
+    use crate::scan::remote::{agent_path, escape, ssh_command, unescape, valid_ssh_host};
+    if !valid_ssh_host(host) {
+        return Err("invalid SSH host".into());
+    }
     if conn.is_none() {
         let mut child = ssh_command(host)
             .arg(format!("{} --agent dupes-hash", agent_path()))
@@ -931,8 +940,11 @@ fn rclone_hash(job: &Job) -> Result<Vec<u8>, String> {
         Kind::Sha1 => "SHA-1",
         _ => return Err("not available for cloud files".into()),
     };
+    if !crate::rclone::valid_remote_path(&job.path) {
+        return Err("invalid remote path".into());
+    }
     let out = crate::rclone::command()
-        .args(["hashsum", name, "--download", &job.path])
+        .args(["hashsum", name, "--download", "--", &job.path])
         .stdin(Stdio::null())
         .output()
         .map_err(|e| format!("cannot run rclone: {e}"))?;

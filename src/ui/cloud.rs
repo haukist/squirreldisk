@@ -205,7 +205,7 @@ impl AccountForm {
         let fields = self.provider.map(|i| PROVIDERS[i].fields).unwrap_or(&[]);
         match &self.original {
             None => {
-                let mut a = vec!["config".into(), "create".into(), name.clone(), self.kind.clone()];
+                let mut a = vec!["config".into(), "create".into(), "--obscure".into(), "--".into(), name.clone(), self.kind.clone()];
                 for (f, v) in fields.iter().zip(&self.values) {
                     if !v.trim().is_empty() {
                         a.push(format!("{}={}", f.key, v.trim()));
@@ -214,34 +214,36 @@ impl AccountForm {
                 if self.provider.is_some_and(|i| PROVIDERS[i].oauth) {
                     a.push("config_is_local=true".into());
                 }
-                a.push("--obscure".into());
                 steps.push(a);
             }
             Some(old) => {
                 // rclone has no rename: copy the config as it is, then drop the old one
                 let renamed = old != &name;
                 if renamed {
-                    let mut a = vec!["config".into(), "create".into(), name.clone(), self.kind.clone()];
-                    a.extend(self.orig_params.iter().map(|(k, v)| format!("{k}={v}")));
-                    a.push("--no-obscure".into());
-                    a.push("--non-interactive".into());
+                    let mut a = vec!["config".into(), "create".into(), "--no-obscure".into(), "--non-interactive".into(), "--".into(), name.clone(), self.kind.clone()];
+                    a.extend(
+                        self.orig_params
+                            .iter()
+                            .filter(|(k, _)| !k.is_empty() && !k.contains('=') && !k.chars().any(|c| c.is_control()))
+                            .map(|(k, v)| format!("{k}={v}")),
+                    );
                     steps.push(a);
                 }
-                let mut a = vec!["config".into(), "update".into(), name.clone()];
+                let mut a = vec!["config".into(), "update".into(), "--obscure".into(), "--".into(), name.clone()];
+                let before = a.len();
                 for ((f, v), was) in fields.iter().zip(&self.values).zip(&self.loaded) {
                     let changed = if f.secret { !v.is_empty() } else { v.trim() != was.trim() };
                     if changed {
                         a.push(format!("{}={}", f.key, v.trim()));
                     }
                 }
-                if a.len() > 3 {
-                    a.push("--obscure".into());
+                if a.len() > before {
                     // don't start the browser sign-in again for a plain edit
                     a.push("config_refresh_token=false".into());
                     steps.push(a);
                 }
                 if renamed {
-                    steps.push(vec!["config".into(), "delete".into(), old.clone()]);
+                    steps.push(vec!["config".into(), "delete".into(), "--".into(), old.clone()]);
                 }
             }
         }
@@ -266,13 +268,13 @@ fn forget(name: String, state: &Arc<std::sync::Mutex<RcloneState>>, ctx: &egui::
     let (state, ctx) = (state.clone(), ctx.clone());
     std::thread::spawn(move || {
         std::thread::sleep(std::time::Duration::from_millis(300));
-        let _ = rclone::command().args(["config", "delete", &name]).stdin(std::process::Stdio::null()).status();
+        let _ = rclone::command().args(["config", "delete", "--", &name]).stdin(std::process::Stdio::null()).status();
         refresh_rclone(&state, &ctx);
     });
 }
 
 fn test_args(name: &str) -> Vec<String> {
-    ["lsd", &format!("{name}:"), "--max-depth", "1", "--contimeout", "15s", "--timeout", "30s", "--retries", "1", "--low-level-retries", "1"]
+    ["lsd", "--max-depth", "1", "--contimeout", "15s", "--timeout", "30s", "--retries", "1", "--low-level-retries", "1", "--", &format!("{name}:")]
         .iter()
         .map(|s| s.to_string())
         .collect()
@@ -527,7 +529,7 @@ impl App {
             }
         }
         if let Some(name) = remove {
-            let _ = rclone::command().args(["config", "delete", &name]).stdin(std::process::Stdio::null()).status();
+            let _ = rclone::command().args(["config", "delete", "--", &name]).stdin(std::process::Stdio::null()).status();
             if path.starts_with(&format!("{name}:")) {
                 path.clear();
             }
@@ -776,7 +778,7 @@ impl App {
         if reconnect && form.task.is_none() {
             form.error = None;
             let name = form.original.clone().unwrap_or_default();
-            form.task = Some((rclone::run(vec!["config".into(), "reconnect".into(), format!("{name}:")], ctx.clone()), Pending::Reconnect));
+            form.task = Some((rclone::run(vec!["config".into(), "reconnect".into(), "--".into(), format!("{name}:")], ctx.clone()), Pending::Reconnect));
         }
         if back {
             form.cancel(&self.rclone, ctx);

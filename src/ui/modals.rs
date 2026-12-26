@@ -741,12 +741,13 @@ impl App {
                 font(11.5),
                 theme.text_faint,
             );
+            let host_valid = crate::scan::remote::valid_ssh_host(host.trim());
             let b = Rect::from_min_size(Pos2::new(card.right() - 150.0, card.bottom() - 60.0), Vec2::new(122.0, 36.0));
-            go |= widgets::button_ex(ui, b, Id::new("ssh-go"), tr("Connect"), Some(Icon::Bolt), BtnStyle::Primary, &theme, !host.trim().is_empty()).clicked();
+            go |= widgets::button_ex(ui, b, Id::new("ssh-go"), tr("Connect"), Some(Icon::Bolt), BtnStyle::Primary, &theme, host_valid).clicked();
             let c = Rect::from_min_size(Pos2::new(card.right() - 260.0, card.bottom() - 60.0), Vec2::new(100.0, 36.0));
             close |= widgets::button(ui, c, Id::new("ssh-cancel"), tr("Cancel"), None, BtnStyle::Ghost, &theme).clicked();
         });
-        if go && !host.trim().is_empty() {
+        if go && crate::scan::remote::valid_ssh_host(host.trim()) {
             let h = host.trim().to_string();
             self.settings.ssh_history.retain(|x| x != &h);
             self.settings.ssh_history.insert(0, h.clone());

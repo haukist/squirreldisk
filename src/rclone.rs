@@ -154,6 +154,11 @@ pub fn valid_name(n: &str) -> bool {
     !n.is_empty() && !n.starts_with('-') && !n.starts_with(' ') && n.chars().all(|c| c.is_alphanumeric() || "_-. @".contains(c)) && !n.ends_with(' ')
 }
 
+/// Returns whether a remote path argument is safe to pass to `rclone`.
+pub fn valid_remote_path(p: &str) -> bool {
+    !p.is_empty() && !p.starts_with('-') && !p.chars().any(|c| c.is_control())
+}
+
 /// Opens a terminal running the interactive `rclone config`, for providers
 /// and options the built-in forms don't cover.
 pub fn open_config_terminal() -> Result<(), String> {
@@ -161,18 +166,35 @@ pub fn open_config_terminal() -> Result<(), String> {
     let conf: Vec<String> = config_file().map(|f| vec!["--config".into(), f.to_string_lossy().into_owned()]).unwrap_or_default();
     #[cfg(target_os = "macos")]
     {
+        use std::io::Write;
+        use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
         // a .command file opens in Terminal without needing Automation permission
-        let f = std::env::temp_dir().join("squirreldisk-rclone-config.command");
+        let dir = crate::settings::config_dir()
+            .map(|d| d.join("run"))
+            .unwrap_or_else(|| std::env::temp_dir().join(format!("squirreldisk-run-{}", std::process::id())));
+        std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&dir).map_err(|e| e.to_string())?;
+        let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+        let f = dir.join("squirreldisk-rclone-config.command");
+        let _ = std::fs::remove_file(&f);
         let q = |s: &str| format!("'{}'", s.replace('\'', "'\\''"));
         let extra: String = conf.iter().map(|a| format!(" {}", q(a))).collect();
-        std::fs::write(&f, format!("#!/bin/sh\nclear\n{} config{extra}\n", q(&bin.to_string_lossy()))).map_err(|e| e.to_string())?;
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o755));
+        let script = format!("#!/bin/sh\nclear\n{} config{extra}\n", q(&bin.to_string_lossy()));
+        let mut file = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o700).open(&f).map_err(|e| e.to_string())?;
+        file.write_all(script.as_bytes()).map_err(|e| e.to_string())?;
+        drop(file);
         Command::new("open").arg(&f).spawn().map(|_| ()).map_err(|e| e.to_string())
     }
     #[cfg(windows)]
     {
-        Command::new("cmd").args(["/c", "start", "rclone config"]).arg(&bin).arg("config").args(&conf).spawn().map(|_| ()).map_err(|e| e.to_string())
+        use std::os::windows::process::CommandExt;
+        const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
+        Command::new(&bin)
+            .arg("config")
+            .args(&conf)
+            .creation_flags(CREATE_NEW_CONSOLE)
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| e.to_string())
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     {
@@ -580,5 +602,15 @@ mod portable_tests {
         std::fs::remove_dir(&portable).unwrap();
         assert_ne!(crate::settings::config_dir(), Some(portable));
         assert_eq!(rclone_config(&super::command()), None);
+    }
+
+    #[test]
+    fn remote_path_validation() {
+        assert!(super::valid_remote_path("gdrive:folder/file.txt"));
+        assert!(super::valid_remote_path("s3:my-bucket/backups"));
+        assert!(!super::valid_remote_path(""));
+        assert!(!super::valid_remote_path("-x"));
+        assert!(!super::valid_remote_path("--config=/tmp/evil.conf"));
+        assert!(!super::valid_remote_path("gdrive:a\nb"));
     }
 }
