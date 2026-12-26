@@ -1,21 +1,13 @@
 //! # Sponsors, the privacy-respecting way
 //!
-//! SquirrelDisk shows one slim sponsor banner. Choosing *which* one is done
-//! **entirely on your computer**:
+//! Sponsor network communication is disabled in this fork: no remote catalog
+//! fetches, no image downloads, no click redirects, and no view reports are
+//! ever sent. Only local dev catalogs (`SQUIRRELDISK_ADS`) are loaded.
 //!
-//! 1. We download the **whole** catalog (`wire::fetch_catalog`). Every user
-//!    makes the exact same request, so the server learns nothing about you.
-//! 2. From data the app already has in memory after a scan, we derive a handful
-//!    of **coarse signals** ([`Signals`]): OS, language, how full the disk is,
-//!    and up to 8 broad interest categories ([`interests`]). They never leave
-//!    the device and are never written to disk.
-//! 3. Each ad carries targeting rules ([`Target`]); we match them locally and
-//!    pick one, weighted, per launch.
-//!
-//! Measurement is aggregate-only (see [`wire`] for the complete list of what is
-//! ever sent): a click goes through a counting redirect that only knows the ad
-//! id, and view counts are sent as daily totals with no identifier of any kind.
-//! Both personalization and measurement can be switched off in Settings.
+//! Choosing an ad from a local catalog is done **entirely on your computer**
+//! from coarse in-memory signals ([`Signals`]): OS, language, how full the
+//! disk is, and up to 8 broad interest categories ([`interests`]). They never
+//! leave the device and are never written to disk.
 
 pub mod images;
 pub mod interests;
@@ -24,7 +16,6 @@ pub mod wire;
 pub use interests::Interest;
 use crate::i18n::{tr, trf};
 use std::collections::HashSet;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 
@@ -217,23 +208,18 @@ pub struct Sponsors {
     local: Option<std::path::PathBuf>,
     signals: Arc<Mutex<Signals>>,
     seed: u64,
-    /// (ad id, placement) already counted during this launch.
-    seen: Mutex<HashSet<(String, &'static str)>>,
-    pending: Arc<Mutex<wire::PendingCounts>>,
-    measurement: Arc<AtomicBool>,
 }
 
 impl Sponsors {
-    /// Sponsor network communication is disabled: this clears any leftover
-    /// `sponsor_counts.json` and only reads a local file when `SQUIRRELDISK_ADS`
-    /// is explicitly set (no HTTP requests or background polling are started).
+    /// Sponsor network communication is disabled: this clears any legacy
+    /// `sponsor_counts.json` / `sponsor-images/` state and only reads a local
+    /// file when `SQUIRRELDISK_ADS` is explicitly set (no HTTP requests or
+    /// background polling are started).
     pub fn start(_measurement: bool) -> Sponsors {
         let catalog = Arc::new(Mutex::new(Vec::new()));
         let signals = Arc::new(Mutex::new(Signals { os: "", ..Default::default() }));
-        let pending = Arc::new(Mutex::new(wire::PendingCounts::default()));
-        pending.lock().unwrap().clear();
+        wire::clear_legacy_state();
         let images = images::Store::default();
-        let measure = Arc::new(AtomicBool::new(false));
         let file = std::env::var_os("SQUIRRELDISK_ADS").filter(|f| !f.is_empty()).map(std::path::PathBuf::from);
         let local = file.as_ref().map(|f| f.parent().map(|d| d.to_path_buf()).unwrap_or_default());
         let (c, s) = (catalog.clone(), signals.clone());
@@ -250,14 +236,12 @@ impl Sponsors {
             }
         });
         let seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(7);
-        Sponsors { catalog, images, local, signals, seed, seen: Mutex::new(HashSet::new()), pending, measurement: measure }
+        Sponsors { catalog, images, local, signals, seed }
     }
 
-    /// Measurement is permanently disabled; turning it off/on clears any local state.
+    /// Measurement is permanently disabled; turning it off/on clears any legacy sponsor state.
     pub fn set_measurement(&self, _on: bool) {
-        self.measurement.store(false, Ordering::Relaxed);
-        self.seen.lock().unwrap().clear();
-        self.pending.lock().unwrap().clear();
+        wire::clear_legacy_state();
     }
 
     pub fn set_disk(&self, full: Option<f32>, external_drive: bool) {
@@ -310,8 +294,7 @@ impl Sponsors {
         let candidates: Vec<(Ad, Vec<String>)> =
             catalog.iter().filter_map(|ad| evaluate(&ad.target, &signals, personalized).map(|why| (ad.clone(), why))).collect();
         let choice = pick(&candidates, self.seed).map(|(ad, why)| Choice { ad: ad.clone(), reasons: why.clone() })?;
-        // Local dev catalogs load pictures from disk; remote catalog pictures are
-        // prefetched uniformly on catalog load so choice never triggers a network fetch.
+        // Local dev catalogs load pictures from disk; network fetches are disabled.
         if let Some(dir) = self.local.as_deref() {
             images::request_local(&self.images, choice.ad.picture_urls(), dir);
         }
@@ -326,9 +309,9 @@ impl Sponsors {
         ad.url.clone()
     }
 
-    /// Views waiting to be reported (shown in Settings, for transparency).
+    /// Views waiting to be reported (always 0 while sponsor networking is off).
     pub fn pending_views(&self) -> u32 {
-        self.pending.lock().unwrap().totals().values().sum()
+        0
     }
 }
 
@@ -367,8 +350,6 @@ mod tests {
 
     #[test]
     fn sponsor_network_is_disabled() {
-        assert!(wire::fetch_catalog(false, true).is_none());
-        assert!(wire::fetch_image("https://www.squirreldisk.com/a.png", true).is_none());
         let s = Sponsors::start(true);
         let ad = Ad { id: "x".into(), url: "https://example.com/sponsor".into(), ..Default::default() };
         s.record_view(&ad, "home", true);
