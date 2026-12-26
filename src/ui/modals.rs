@@ -671,6 +671,9 @@ impl App {
         if !s.personalized_sponsors && self.settings.personalized_sponsors {
             self.sponsors.forget_interests();
         }
+        if s.sponsor_measurement != self.settings.sponsor_measurement {
+            self.sponsors.set_measurement(s.sponsor_measurement);
+        }
         if !s.sound {
             if let Some(snd) = self.sounds.as_mut() {
                 snd.close();

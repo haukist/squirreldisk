@@ -24,6 +24,7 @@ pub mod wire;
 pub use interests::Interest;
 use crate::i18n::{tr, trf};
 use std::collections::HashSet;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 
@@ -219,19 +220,23 @@ pub struct Sponsors {
     /// (ad id, placement) already counted during this launch.
     seen: Mutex<HashSet<(String, &'static str)>>,
     pending: Arc<Mutex<wire::PendingCounts>>,
+    measurement: Arc<AtomicBool>,
 }
 
 impl Sponsors {
-    /// Downloads the catalog and, if allowed, flushes yesterday's view totals.
-    /// The catalog is then refreshed every hour while the app is open.
+    /// Downloads the catalog, prefetches all catalog images uniformly (so image
+    /// fetches never leak which targeted ad matched), and if allowed flushes
+    /// yesterday's view totals. Hourly refresh pings only run while measurement
+    /// is enabled.
     pub fn start(measurement: bool) -> Sponsors {
         let catalog = Arc::new(Mutex::new(Vec::new()));
         let signals = Arc::new(Mutex::new(Signals { os: "", ..Default::default() }));
         let pending = Arc::new(Mutex::new(wire::PendingCounts::load()));
         let images = images::Store::default();
+        let measure = Arc::new(AtomicBool::new(measurement));
         let file = std::env::var_os("SQUIRRELDISK_ADS").filter(|f| !f.is_empty()).map(std::path::PathBuf::from);
         let local = file.as_ref().map(|f| f.parent().map(|d| d.to_path_buf()).unwrap_or_default());
-        let (c, s, p) = (catalog.clone(), signals.clone(), pending.clone());
+        let (c, s, p, imgs, m) = (catalog.clone(), signals.clone(), pending.clone(), images.clone(), measure.clone());
         std::thread::spawn(move || {
             let detected = Signals::detect();
             {
@@ -244,23 +249,39 @@ impl Sponsors {
                 *c.lock().unwrap() = wire::read_catalog_file(&file).unwrap_or_default();
                 return;
             }
-            if let Some(ads) = wire::fetch_catalog(false) {
+            let allow_measure = m.load(Ordering::Relaxed);
+            if let Some(ads) = wire::fetch_catalog(false, allow_measure) {
                 images::prune_cache(&ads);
+                images::prefetch(&imgs, &ads, allow_measure);
                 *c.lock().unwrap() = ads;
             }
-            if measurement {
-                wire::report_counts_if_due(&p);
+            if allow_measure {
+                wire::report_counts_if_due(&p, &m);
             }
             loop {
                 std::thread::sleep(std::time::Duration::from_secs(3600));
-                if let Some(ads) = wire::fetch_catalog(true) {
+                if !m.load(Ordering::Relaxed) {
+                    continue;
+                }
+                if let Some(ads) = wire::fetch_catalog(true, true) {
                     images::prune_cache(&ads);
+                    images::prefetch(&imgs, &ads, true);
                     *c.lock().unwrap() = ads;
                 }
             }
         });
         let seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(7);
-        Sponsors { catalog, images, local, signals, seed, seen: Mutex::new(HashSet::new()), pending }
+        Sponsors { catalog, images, local, signals, seed, seen: Mutex::new(HashSet::new()), pending, measurement: measure }
+    }
+
+    /// Updates the measurement flag live; turning it off clears any pending
+    /// local view counts from memory and disk.
+    pub fn set_measurement(&self, on: bool) {
+        self.measurement.store(on, Ordering::Relaxed);
+        if !on {
+            self.seen.lock().unwrap().clear();
+            self.pending.lock().unwrap().clear();
+        }
     }
 
     pub fn set_disk(&self, full: Option<f32>, external_drive: bool) {
@@ -313,8 +334,11 @@ impl Sponsors {
         let candidates: Vec<(Ad, Vec<String>)> =
             catalog.iter().filter_map(|ad| evaluate(&ad.target, &signals, personalized).map(|why| (ad.clone(), why))).collect();
         let choice = pick(&candidates, self.seed).map(|(ad, why)| Choice { ad: ad.clone(), reasons: why.clone() })?;
-        // only the pictures of the ad shown are downloaded
-        images::request(&self.images, choice.ad.picture_urls(), self.local.as_deref());
+        // Local dev catalogs load pictures from disk; remote catalog pictures are
+        // prefetched uniformly on catalog load so choice never triggers a network fetch.
+        if let Some(dir) = self.local.as_deref() {
+            images::request_local(&self.images, choice.ad.picture_urls(), dir);
+        }
         Some(choice)
     }
 

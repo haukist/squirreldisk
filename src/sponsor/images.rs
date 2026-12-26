@@ -1,18 +1,26 @@
 //! Sponsor pictures: PNG, JPEG and GIF, animated or not.
 //!
-//! Only the pictures of the ad shown are downloaded. They are kept on disk as
-//! long as the server's `Cache-Control` allows, then asked again with their
-//! `ETag` / `Last-Modified` (a 304 keeps the copy); without a connection the
-//! copy is used even if stale. Files of ads that left the catalog are removed.
+//! Pictures are prefetched uniformly across the catalog so fetching an image
+//! cannot reveal which targeted ad matched locally. They are kept on disk as
+//! long as the server's `Cache-Control: max-age` allows (without storing or
+//! sending ETag / Last-Modified tracking headers); without a connection the
+//! cached copy is used even if stale. Files of ads that left the catalog are
+//! removed.
 
 use super::Ad;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::Cursor;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 /// Larger files are not downloaded.
 pub const MAX_BYTES: u64 = 4 << 20;
+/// Maximum number of unique picture URLs prefetched uniformly per catalog.
+/// Ads whose pictures fall beyond this cap display their text/icon banner
+/// instead of triggering an on-demand targeted fetch.
+const MAX_PREFETCH: usize = 24;
+/// Upper bound on local disk cache TTL (7 days).
+const MAX_CACHE_AGE: u64 = 7 * 86_400;
 /// Larger pictures are not decoded.
 const MAX_SIDE: u32 = 4096;
 /// Frames are scaled down to fit this box: about twice the banner's size.
@@ -56,8 +64,6 @@ fn cache_name(url: &str) -> String {
 /// What the server said about a cached picture.
 #[derive(Default, serde::Serialize, serde::Deserialize)]
 struct Meta {
-    etag: Option<String>,
-    last_modified: Option<String>,
     /// Usable without asking until this time (seconds since 1970).
     fresh_until: u64,
 }
@@ -67,9 +73,9 @@ fn now() -> u64 {
 }
 
 /// What `Cache-Control` allows: whether to keep a copy, and for how long it
-/// needs no new request (seconds).
+/// needs no new request (seconds, capped at [`MAX_CACHE_AGE`]).
 fn freshness(cache_control: Option<&str>) -> (bool, u64) {
-    let mut age = 0;
+    let mut age = 0u64;
     for d in cache_control.unwrap_or("").split(',').map(|d| d.trim().to_ascii_lowercase()) {
         if d == "no-store" {
             return (false, 0);
@@ -78,15 +84,43 @@ fn freshness(cache_control: Option<&str>) -> (bool, u64) {
             return (true, 0);
         }
         if let Some(v) = d.strip_prefix("max-age=") {
-            age = v.trim_matches('"').parse().unwrap_or(0);
+            age = v.trim_matches('"').parse::<u64>().unwrap_or(0).min(MAX_CACHE_AGE);
         }
     }
     (true, age)
 }
 
-/// Starts loading in the background the pictures in `urls` not asked for
-/// yet. `local` (development) reads them from that folder instead.
-pub fn request<'a>(store: &Store, urls: impl Iterator<Item = &'a str>, local: Option<&Path>) {
+/// Checks that a relative local picture path (from `SQUIRRELDISK_ADS`) cannot
+/// escape the catalog directory.
+fn safe_local_rel(rel: &str) -> bool {
+    let p = Path::new(rel);
+    !rel.is_empty() && !p.is_absolute() && !p.components().any(|c| matches!(c, Component::ParentDir | Component::RootDir | Component::Prefix(_)))
+}
+
+/// Collects up to [`MAX_PREFETCH`] unique picture URLs across the catalog.
+fn prefetch_urls(ads: &[Ad]) -> Vec<&str> {
+    let mut seen = HashSet::new();
+    let mut urls = Vec::new();
+    for ad in ads {
+        for url in ad.picture_urls() {
+            if seen.insert(url) {
+                urls.push(url);
+                if urls.len() >= MAX_PREFETCH {
+                    return urls;
+                }
+            }
+        }
+    }
+    urls
+}
+
+/// Prefetches unique picture URLs uniformly across the whole catalog so no
+/// single-ad fetch can leak which targeting rule matched locally.
+pub fn prefetch(store: &Store, ads: &[Ad], measurement: bool) {
+    request_remote(store, prefetch_urls(ads).into_iter(), measurement);
+}
+
+fn request_remote<'a>(store: &Store, urls: impl Iterator<Item = &'a str>, measurement: bool) {
     for url in urls {
         {
             let mut s = store.lock().unwrap();
@@ -95,12 +129,9 @@ pub fn request<'a>(store: &Store, urls: impl Iterator<Item = &'a str>, local: Op
             }
             s.insert(url.to_string(), State::Loading);
         }
-        let (store, url, local) = (store.clone(), url.to_string(), local.map(Path::to_path_buf));
+        let (store, url) = (store.clone(), url.to_string());
         std::thread::spawn(move || {
-            let bytes = match &local {
-                Some(dir) => std::fs::read(dir.join(&url)).ok(),
-                None => cached_or_fetched(&url),
-            };
+            let bytes = cached_or_fetched(&url, measurement);
             let state = match bytes.as_deref().and_then(decode) {
                 Some(p) => State::Ready(Arc::new(p)),
                 None => State::Failed,
@@ -110,9 +141,32 @@ pub fn request<'a>(store: &Store, urls: impl Iterator<Item = &'a str>, local: Op
     }
 }
 
-/// The picture at `url`, from the disk cache while it is fresh, else from
-/// the server (conditionally, if we have a copy).
-fn cached_or_fetched(url: &str) -> Option<Vec<u8>> {
+/// Starts loading local development pictures (from `SQUIRRELDISK_ADS`) in the
+/// background, rejecting absolute paths or `..` traversal.
+pub fn request_local<'a>(store: &Store, urls: impl Iterator<Item = &'a str>, dir: &Path) {
+    for url in urls {
+        {
+            let mut s = store.lock().unwrap();
+            if s.contains_key(url) {
+                continue;
+            }
+            s.insert(url.to_string(), State::Loading);
+        }
+        let (store, url, dir) = (store.clone(), url.to_string(), dir.to_path_buf());
+        std::thread::spawn(move || {
+            let bytes = safe_local_rel(&url).then(|| std::fs::read(dir.join(&url)).ok()).flatten();
+            let state = match bytes.as_deref().and_then(decode) {
+                Some(p) => State::Ready(Arc::new(p)),
+                None => State::Failed,
+            };
+            store.lock().unwrap().insert(url, state);
+        });
+    }
+}
+
+/// The picture at `url`, from the disk cache while it is fresh, else fetched
+/// from the server without sending ETag / Last-Modified tracking headers.
+fn cached_or_fetched(url: &str, measurement: bool) -> Option<Vec<u8>> {
     let dir = cache_dir();
     let data = dir.as_ref().map(|d| d.join(cache_name(url)));
     let meta_file = dir.as_ref().map(|d| d.join(format!("{}.json", cache_name(url))));
@@ -121,9 +175,7 @@ fn cached_or_fetched(url: &str) -> Option<Vec<u8>> {
     if cached.is_some() && now() < meta.fresh_until {
         return cached;
     }
-    let have = cached.is_some();
-    let resp = super::wire::fetch_image(url, meta.etag.as_deref().filter(|_| have), meta.last_modified.as_deref().filter(|_| have));
-    let Some(resp) = resp else {
+    let Some(resp) = super::wire::fetch_image(url, measurement) else {
         // offline or refused: the copy we have, however old
         return cached;
     };
@@ -133,29 +185,20 @@ fn cached_or_fetched(url: &str) -> Option<Vec<u8>> {
             let _ = std::fs::write(f, s);
         }
     };
-    match resp.body {
-        // 304: ours is current
-        None => {
-            let cached = cached?;
-            save_meta(&Meta { etag: resp.etag.or(meta.etag), last_modified: resp.last_modified.or(meta.last_modified), fresh_until: now() + age });
-            Some(cached)
+    let bytes = resp.body;
+    if let (Some(data), true) = (data.as_ref(), keep && decode(&bytes).is_some()) {
+        let _ = std::fs::create_dir_all(data.parent().unwrap());
+        let tmp = data.with_extension("part");
+        if std::fs::write(&tmp, &bytes).is_ok() && std::fs::rename(&tmp, data).is_ok() {
+            save_meta(&Meta { fresh_until: now().saturating_add(age) });
         }
-        Some(bytes) => {
-            if let (Some(data), true) = (data.as_ref(), keep && decode(&bytes).is_some()) {
-                let _ = std::fs::create_dir_all(data.parent().unwrap());
-                let tmp = data.with_extension("part");
-                if std::fs::write(&tmp, &bytes).is_ok() && std::fs::rename(&tmp, data).is_ok() {
-                    save_meta(&Meta { etag: resp.etag, last_modified: resp.last_modified, fresh_until: now() + age });
-                }
-            } else {
-                // not to be kept (no-store), or broken
-                for f in [data.as_ref(), meta_file.as_ref()].into_iter().flatten() {
-                    let _ = std::fs::remove_file(f);
-                }
-            }
-            Some(bytes)
+    } else {
+        // not to be kept (no-store), or broken
+        for f in [data.as_ref(), meta_file.as_ref()].into_iter().flatten() {
+            let _ = std::fs::remove_file(f);
         }
     }
+    Some(bytes)
 }
 
 /// Removes cached pictures no ad of the catalog uses.
@@ -284,15 +327,16 @@ mod tests {
         eprintln!("{:?}, {} frames", p.size, p.frames.len());
     }
 
-    /// Against a server answering 200 with an ETag and `max-age=0`, then 304
-    /// with `max-age=3600`: three rounds, two requests (the second conditional).
+    /// Against a server answering 200 with `Cache-Control: max-age=3600`:
+    /// three rounds, one network fetch and two local cache hits (no conditional
+    /// ETag / Last-Modified headers are ever sent).
     /// `SD_TEST_IMAGE_URL=<url> SQUIRRELDISK_CONFIG_DIR=<tmp> cargo test -- --ignored http_cache`
     #[test]
     #[ignore]
     fn http_cache() {
         let url = std::env::var("SD_TEST_IMAGE_URL").unwrap();
         for i in 0..3 {
-            let bytes = cached_or_fetched(&url).expect("no picture");
+            let bytes = cached_or_fetched(&url, false).expect("no picture");
             assert!(decode(&bytes).is_some(), "round {i}");
         }
     }
@@ -303,7 +347,19 @@ mod tests {
         assert_eq!(freshness(Some("max-age=600, no-cache")), (true, 0));
         assert_eq!(freshness(Some("no-store")), (false, 0));
         assert_eq!(freshness(Some("Max-Age=\"60\"")), (true, 60));
+        assert_eq!(freshness(Some("max-age=999999999")), (true, MAX_CACHE_AGE));
         assert_eq!(freshness(None), (true, 0));
+        assert!(safe_local_rel("banner.png"));
+        assert!(safe_local_rel("sub/banner.png"));
+        assert!(!safe_local_rel("../secret.png"));
+        assert!(!safe_local_rel("/etc/passwd"));
+        assert!(!safe_local_rel(""));
+
+        let ads = vec![
+            Ad { image: "https://www.squirreldisk.com/a.png".into(), images: vec!["https://www.squirreldisk.com/b.png".into()], ..Default::default() },
+            Ad { image: "https://www.squirreldisk.com/a.png".into(), images: vec!["https://www.squirreldisk.com/c.png".into()], ..Default::default() },
+        ];
+        assert_eq!(prefetch_urls(&ads), vec!["https://www.squirreldisk.com/a.png", "https://www.squirreldisk.com/b.png", "https://www.squirreldisk.com/c.png"]);
     }
 
     #[test]
