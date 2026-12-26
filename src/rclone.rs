@@ -404,6 +404,23 @@ mod tasks {
     // installer: official build from downloads.rclone.org, checksum-verified
 
     const DL: &str = "https://downloads.rclone.org";
+    const MAX_RCLONE_ZIP_BYTES: u64 = 256 * 1024 * 1024;
+    const MAX_UNZIP_BYTES: usize = 256 * 1024 * 1024;
+
+    pub(crate) fn valid_rclone_version(v: &str) -> bool {
+        if !v.starts_with('v') || v.len() > 20 {
+            return false;
+        }
+        let mut parts = v[1..].split('.');
+        let mut count = 0usize;
+        for part in &mut parts {
+            if part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()) {
+                return false;
+            }
+            count += 1;
+        }
+        (2..=4).contains(&count)
+    }
 
     fn platform() -> Result<(&'static str, &'static str), String> {
         let os = match std::env::consts::OS {
@@ -438,7 +455,10 @@ mod tasks {
 
     fn agent() -> ureq::Agent {
         ureq::Agent::config_builder()
+            .https_only(true)
             .timeout_connect(Some(std::time::Duration::from_secs(15)))
+            .timeout_recv_response(Some(std::time::Duration::from_secs(30)))
+            .timeout_global(Some(std::time::Duration::from_secs(600)))
             .user_agent(concat!("SquirrelDisk/", env!("CARGO_PKG_VERSION")))
             .build()
             .into()
@@ -453,7 +473,7 @@ mod tasks {
         // "rclone v1.71.1"
         let version = get_text(&format!("{DL}/version.txt"))?;
         let version = version.trim().trim_start_matches("rclone").trim().to_string();
-        if !version.starts_with('v') || version.len() > 20 {
+        if !valid_rclone_version(&version) {
             return Err(format!("unexpected rclone version '{version}'"));
         }
         let stem = format!("rclone-{version}-{os}-{arch}");
@@ -469,9 +489,12 @@ mod tasks {
 
         let mut resp = ag.get(&format!("{DL}/{version}/{stem}.zip")).call().map_err(|e| e.to_string())?;
         let total = resp.headers().get("content-length").and_then(|v| v.to_str().ok()).and_then(|v| v.parse().ok()).unwrap_or(0u64);
+        if total > MAX_RCLONE_ZIP_BYTES {
+            return Err("rclone archive is too large".into());
+        }
         t.total.store(total, Ordering::Relaxed);
-        let mut body = resp.body_mut().with_config().limit(256 * 1024 * 1024).reader();
-        let mut zip = Vec::with_capacity(total as usize);
+        let mut body = resp.body_mut().with_config().limit(MAX_RCLONE_ZIP_BYTES).reader();
+        let mut zip = Vec::with_capacity(total.min(64 * 1024 * 1024) as usize);
         let mut buf = vec![0u8; 64 * 1024];
         let mut last = std::time::Instant::now();
         loop {
@@ -481,6 +504,9 @@ mod tasks {
             let n = body.read(&mut buf).map_err(|e| e.to_string())?;
             if n == 0 {
                 break;
+            }
+            if (zip.len() as u64).saturating_add(n as u64) > MAX_RCLONE_ZIP_BYTES {
+                return Err("rclone archive exceeded size limit".into());
             }
             zip.extend_from_slice(&buf[..n]);
             t.got.store(zip.len() as u64, Ordering::Relaxed);
@@ -496,47 +522,86 @@ mod tasks {
         }
         let exe = unzip_one(&zip, &format!("{stem}/{}", exe_name()))?;
         let dir = managed_dir().ok_or("no data folder")?;
-        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-        let tmp = dir.join(format!("{}.part", exe_name()));
-        std::fs::write(&tmp, &exe).map_err(|e| e.to_string())?;
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755)).map_err(|e| e.to_string())?;
+            use std::os::unix::fs::DirBuilderExt;
+            std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&dir).map_err(|e| e.to_string())?;
         }
-        std::fs::rename(&tmp, dir.join(exe_name())).map_err(|e| e.to_string())?;
-        Ok(())
+        #[cfg(not(unix))]
+        {
+            std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        }
+        let mut rand_bytes = [0u8; 8];
+        ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut rand_bytes).map_err(|_| "random generator failed".to_string())?;
+        let suffix: String = rand_bytes.iter().map(|b| format!("{b:02x}")).collect();
+        let tmp = dir.join(format!("{}.{suffix}.part", exe_name()));
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o700);
+        }
+        let write_res = (|| -> Result<(), String> {
+            let mut f = opts.open(&tmp).map_err(|e| e.to_string())?;
+            f.write_all(&exe).map_err(|e| e.to_string())?;
+            f.sync_all().map_err(|e| e.to_string())?;
+            drop(f);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755)).map_err(|e| e.to_string())?;
+            }
+            std::fs::rename(&tmp, dir.join(exe_name())).map_err(|e| e.to_string())
+        })();
+        if write_res.is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        write_res
     }
 
     /// Extracts a single entry from a zip archive held in memory.
-    fn unzip_one(zip: &[u8], name: &str) -> Result<Vec<u8>, String> {
-        let u16at = |o: usize| -> Option<usize> { zip.get(o..o + 2).map(|b| u16::from_le_bytes([b[0], b[1]]) as usize) };
-        let u32at = |o: usize| -> Option<usize> { zip.get(o..o + 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize) };
+    pub(crate) fn unzip_one(zip: &[u8], name: &str) -> Result<Vec<u8>, String> {
+        let u16at = |o: usize| -> Option<usize> { zip.get(o..o.checked_add(2)?).map(|b| u16::from_le_bytes([b[0], b[1]]) as usize) };
+        let u32at = |o: usize| -> Option<usize> { zip.get(o..o.checked_add(4)?).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize) };
         let bad = || "bad zip archive".to_string();
         // end of central directory: last 22..(22+64k) bytes
         let lo = zip.len().saturating_sub(22 + 65535);
         let eocd = (lo..zip.len().saturating_sub(21)).rev().find(|&i| u32at(i) == Some(0x0605_4b50)).ok_or_else(bad)?;
-        let entries = u16at(eocd + 10).ok_or_else(bad)?;
-        let mut p = u32at(eocd + 16).ok_or_else(bad)?;
+        let entries = u16at(eocd.checked_add(10).ok_or_else(bad)?).ok_or_else(bad)?;
+        let mut p = u32at(eocd.checked_add(16).ok_or_else(bad)?).ok_or_else(bad)?;
         for _ in 0..entries {
             if u32at(p) != Some(0x0201_4b50) {
                 return Err(bad());
             }
-            let method = u16at(p + 10).ok_or_else(bad)?;
-            let csize = u32at(p + 20).ok_or_else(bad)?;
-            let usize_ = u32at(p + 24).ok_or_else(bad)?;
-            let (n, e, c) = (u16at(p + 28).ok_or_else(bad)?, u16at(p + 30).ok_or_else(bad)?, u16at(p + 32).ok_or_else(bad)?);
-            let local = u32at(p + 42).ok_or_else(bad)?;
-            let ename = zip.get(p + 46..p + 46 + n).ok_or_else(bad)?;
+            let method = u16at(p.checked_add(10).ok_or_else(bad)?).ok_or_else(bad)?;
+            let csize = u32at(p.checked_add(20).ok_or_else(bad)?).ok_or_else(bad)?;
+            let usize_ = u32at(p.checked_add(24).ok_or_else(bad)?).ok_or_else(bad)?;
+            if usize_ > MAX_UNZIP_BYTES {
+                return Err("archive entry is too large".into());
+            }
+            let n = u16at(p.checked_add(28).ok_or_else(bad)?).ok_or_else(bad)?;
+            let e = u16at(p.checked_add(30).ok_or_else(bad)?).ok_or_else(bad)?;
+            let c = u16at(p.checked_add(32).ok_or_else(bad)?).ok_or_else(bad)?;
+            let local = u32at(p.checked_add(42).ok_or_else(bad)?).ok_or_else(bad)?;
+            let name_start = p.checked_add(46).ok_or_else(bad)?;
+            let name_end = name_start.checked_add(n).ok_or_else(bad)?;
+            let ename = zip.get(name_start..name_end).ok_or_else(bad)?;
             if ename == name.as_bytes() {
                 if u32at(local) != Some(0x0403_4b50) {
                     return Err(bad());
                 }
-                let start = local + 30 + u16at(local + 26).ok_or_else(bad)? + u16at(local + 28).ok_or_else(bad)?;
-                let data = zip.get(start..start + csize).ok_or_else(bad)?;
+                let l_n = u16at(local.checked_add(26).ok_or_else(bad)?).ok_or_else(bad)?;
+                let l_e = u16at(local.checked_add(28).ok_or_else(bad)?).ok_or_else(bad)?;
+                let start = local.checked_add(30).and_then(|v| v.checked_add(l_n)).and_then(|v| v.checked_add(l_e)).ok_or_else(bad)?;
+                let end = start.checked_add(csize).ok_or_else(bad)?;
+                let data = zip.get(start..end).ok_or_else(bad)?;
                 let out = match method {
                     0 => data.to_vec(),
-                    8 => miniz_oxide::inflate::decompress_to_vec_with_limit(data, usize_.max(1) + 1024).map_err(|_| bad())?,
+                    8 => {
+                        let limit = usize_.saturating_add(1024).min(MAX_UNZIP_BYTES + 1024);
+                        miniz_oxide::inflate::decompress_to_vec_with_limit(data, limit).map_err(|_| bad())?
+                    }
                     _ => return Err("unsupported zip compression".into()),
                 };
                 if out.len() != usize_ {
@@ -544,7 +609,7 @@ mod tasks {
                 }
                 return Ok(out);
             }
-            p += 46 + n + e + c;
+            p = name_end.checked_add(e).and_then(|v| v.checked_add(c)).ok_or_else(bad)?;
         }
         Err(format!("{name} not found in archive"))
     }
@@ -559,6 +624,22 @@ mod tests {
         assert_eq!(super::last_error(s3, ""), "InvalidAccessKeyId: The AWS Access Key Id you provided does not exist in our records.");
         let sftp = "2026/09/28 12:14:28 NOTICE: t1: No host key validation is being performed.\n2026/09/28 12:14:28 CRITICAL: Failed to create file system for \"t1:\": NewFs: couldn't connect SSH: dial tcp: lookup example.invalid: no such host";
         assert_eq!(super::last_error(sftp, ""), "create file system for \"t1:\": NewFs: couldn't connect SSH: dial tcp: lookup example.invalid: no such host");
+    }
+
+    #[test]
+    fn rclone_version_and_zip_validation() {
+        assert!(super::valid_rclone_version("v1.71.1"));
+        assert!(super::valid_rclone_version("v1.71"));
+        assert!(super::valid_rclone_version("v1.71.1.2"));
+        assert!(!super::valid_rclone_version("v1/../../evil"));
+        assert!(!super::valid_rclone_version("v1.0?foo=bar"));
+        assert!(!super::valid_rclone_version("1.71.1"));
+        assert!(!super::valid_rclone_version("v"));
+        assert!(!super::valid_rclone_version("v1..2"));
+        assert!(!super::valid_rclone_version("v1.2.3.4.5"));
+        assert!(!super::valid_rclone_version("v1.71."));
+        assert!(super::unzip_one(&[], "rclone").is_err());
+        assert!(super::unzip_one(b"PK\x05\x06\x00\x00\x00\x00\x01\x00\x01\x00\xff\xff\xff\xff\xff\xff\xff\xff\x00\x00", "rclone").is_err());
     }
 
     #[test]
