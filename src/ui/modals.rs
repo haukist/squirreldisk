@@ -527,7 +527,7 @@ impl App {
                 ui.painter().text(lr.left_top(), Align2::LEFT_TOP, link, font(11.5), lc);
                 ui.painter().line_segment([Pos2::new(lr.left(), lr.bottom()), Pos2::new(lr.right(), lr.bottom())], Stroke::new(1.0, with_alpha(lc, 0.6)));
                 if lresp.clicked() {
-                    super::app::os_open("https://github.com/adileo/squirreldisk/blob/main/LICENSE", false);
+                    super::app::os_open_url("https://github.com/adileo/squirreldisk/blob/main/LICENSE");
                 }
                 y += 22.0;
 

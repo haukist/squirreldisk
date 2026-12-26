@@ -579,7 +579,8 @@ fn read_meta(path: &str) -> Option<Meta> {
     for n in names {
         c.args(["-name", n]);
     }
-    let out = c.arg(path).output().ok()?;
+    let safe_path = if path.starts_with('-') { format!("./{path}") } else { path.to_string() };
+    let out = c.arg(safe_path).output().ok()?;
     let text = String::from_utf8_lossy(&out.stdout);
     let v: Vec<&str> = text.split('\0').map(|s| s.trim()).collect();
     let get = |k: usize| v.get(k).copied().filter(|s| !s.is_empty() && *s != "(null)");
@@ -674,19 +675,42 @@ fn thumb_worker(q: Arc<ThumbQueue>) {
 }
 
 fn quicklook(path: &str, id: u32) -> Option<egui::ColorImage> {
-    let dir = std::env::temp_dir().join(format!("squirreldisk-thumbs-{}", std::process::id())).join(id.to_string());
-    std::fs::create_dir_all(&dir).ok()?;
-    let status = std::process::Command::new("qlmanage")
-        .args(["-t", "-s", "480", "-o"])
-        .arg(&dir)
-        .arg(path)
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .ok()?;
-    let name = std::path::Path::new(path).file_name()?.to_string_lossy().into_owned();
-    let png = dir.join(format!("{name}.png"));
-    let img = status.success().then(|| tiny_skia::Pixmap::load_png(&png).ok()).flatten();
+    use std::fmt::Write;
+    let mut rand_bytes = [0u8; 8];
+    ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut rand_bytes).ok()?;
+    let mut suffix = String::with_capacity(rand_bytes.len() * 2);
+    for b in rand_bytes {
+        let _ = write!(suffix, "{b:02x}");
+    }
+    let base = crate::settings::config_dir()
+        .map(|d| d.join("cache").join("thumbs"))
+        .unwrap_or_else(|| std::env::temp_dir().join(format!("squirreldisk-thumbs-{}", std::process::id())));
+    let dir = base.join(format!("{id}-{suffix}"));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&base).ok()?;
+        let _ = std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o700));
+        std::fs::DirBuilder::new().mode(0o700).create(&dir).ok()?;
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::create_dir_all(&dir).ok()?;
+    }
+    let safe_path = if path.starts_with('-') { format!("./{path}") } else { path.to_string() };
+    let img = (|| {
+        let status = std::process::Command::new("qlmanage")
+            .args(["-t", "-s", "480", "-o"])
+            .arg(&dir)
+            .arg(&safe_path)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .ok()?;
+        let name = std::path::Path::new(path).file_name()?.to_string_lossy().into_owned();
+        let png = dir.join(format!("{name}.png"));
+        status.success().then(|| tiny_skia::Pixmap::load_png(&png).ok()).flatten()
+    })();
     let _ = std::fs::remove_dir_all(&dir);
     let pm = img?;
     Some(egui::ColorImage::from_rgba_premultiplied([pm.width() as usize, pm.height() as usize], pm.data()))

@@ -328,8 +328,11 @@ mod tasks {
                 use std::io::BufRead;
                 for line in std::io::BufReader::new(e).lines().map_while(Result::ok) {
                     if let Some(i) = line.find("http://127.0.0.1:") {
-                        let url = line[i..].split_whitespace().next().unwrap_or("").to_string();
-                        *l2.lock().unwrap() = Some(url);
+                        let token = line[i..].split_whitespace().next().unwrap_or("");
+                        let url = token.trim_matches(|c: char| matches!(c, '"' | '\'' | ')' | ']' | '(' | '[' | '.' | ','));
+                        if crate::ui::app::valid_open_url(url) {
+                            *l2.lock().unwrap() = Some(url.to_string());
+                        }
                     }
                     s.push_str(&line);
                     s.push('\n');

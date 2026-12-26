@@ -18,11 +18,16 @@
 //! * `SQD_UPDATE=available|downloading|ready` fake an update, to see the button
 //!   and the update window; `SQD_UPDATE_NOTES=<file>` gives its release notes
 
+#[cfg(debug_assertions)]
 use super::app::{App, Modal, Target};
+#[cfg(not(debug_assertions))]
+use super::app::App;
 use eframe::egui;
+#[cfg(debug_assertions)]
 use std::path::PathBuf;
 
 #[derive(Default)]
+#[cfg_attr(not(debug_assertions), allow(dead_code))]
 pub struct Debug {
     shots: Vec<f64>,
     prefix: Option<String>,
@@ -36,16 +41,35 @@ pub struct Debug {
 
 impl Debug {
     pub fn from_env() -> Self {
-        let shots = std::env::var("SQD_SHOT_AT")
-            .ok()
-            .map(|s| s.split(',').filter_map(|x| x.trim().parse().ok()).collect())
-            .unwrap_or_else(|| vec![3.0]);
-        Debug { shots, prefix: std::env::var("SQD_SHOT").ok(), ..Default::default() }
+        #[cfg(not(debug_assertions))]
+        {
+            Debug::default()
+        }
+        #[cfg(debug_assertions)]
+        {
+            let shots = std::env::var("SQD_SHOT_AT")
+                .ok()
+                .map(|s| s.split(',').filter_map(|x| x.trim().parse().ok()).collect())
+                .unwrap_or_else(|| vec![3.0]);
+            Debug { shots, prefix: std::env::var("SQD_SHOT").ok(), ..Default::default() }
+        }
     }
 }
 
 impl App {
     pub fn debug_hooks(&mut self, ctx: &egui::Context) {
+        #[cfg(not(debug_assertions))]
+        {
+            let _ = ctx;
+        }
+        #[cfg(debug_assertions)]
+        {
+            self.debug_hooks_impl(ctx);
+        }
+    }
+
+    #[cfg(debug_assertions)]
+    fn debug_hooks_impl(&mut self, ctx: &egui::Context) {
         if let Ok(u) = std::env::var("SQD_UPDATE") {
             use crate::update::{Release, State};
             let notes = std::env::var("SQD_UPDATE_NOTES").ok().and_then(|f| std::fs::read_to_string(f).ok()).unwrap_or_default();
@@ -217,6 +241,7 @@ impl App {
     }
 }
 
+#[cfg(debug_assertions)]
 fn write_bmp(path: &str, img: &egui::ColorImage) -> std::io::Result<()> {
     let (w, h) = (img.size[0] as u32, img.size[1] as u32);
     let data_len = w * h * 4;

@@ -518,7 +518,7 @@ impl App {
             }
         }
         if other_ways {
-            super::app::os_open("https://rclone.org/install/", false);
+            super::app::os_open_url("https://rclone.org/install/");
         }
         if refresh {
             refresh_rclone(&self.rclone, ctx);
@@ -757,7 +757,7 @@ impl App {
             form.pick(i, &existing);
         }
         if let Some(l) = open_link {
-            super::app::os_open(&l, false);
+            super::app::os_open_url(&l);
         }
         if terminal {
             if let Err(e) = rclone::open_config_terminal() {

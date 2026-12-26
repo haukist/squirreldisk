@@ -635,7 +635,7 @@ impl App {
         let arts: Vec<&super::ads::Art> = pictures.iter().filter_map(|(u, _)| self.sponsor_art.get(u)).collect();
         let art = super::ads::best(arts.iter().map(|a| a.size()), rect.size()).map(|i| arts[i]);
         if let super::ads::BannerAction::Open = super::ads::banner(ui, rect, egui::Id::new(("sponsor", placement)), &choice, art, personalized, &theme) {
-            os_open(&self.sponsors.click_url(&choice.ad, placement, measure), false);
+            os_open_url(&self.sponsors.click_url(&choice.ad, placement, measure));
         }
     }
 
@@ -1215,8 +1215,36 @@ impl eframe::App for App {
     }
 }
 
+/// Returns whether `url` is safe to open in the user's browser:
+/// `https://<host>...` or local rclone OAuth callback `http://127.0.0.1:<port>/...`.
+pub fn valid_open_url(url: &str) -> bool {
+    if url.is_empty() || url.chars().any(|c| c.is_whitespace() || c.is_control() || matches!(c, '"' | '\\' | '<' | '>')) {
+        return false;
+    }
+    if let Some(rest) = url.strip_prefix("https://") {
+        let host = rest.split(['/', '?', '#']).next().unwrap_or("");
+        return !host.is_empty() && !host.contains('@');
+    }
+    if let Some(rest) = url.strip_prefix("http://127.0.0.1:") {
+        let (port, tail) = rest.split_once('/').map(|(p, t)| (p, Some(t))).unwrap_or((rest, None));
+        return !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) && port.parse::<u16>().is_ok_and(|p| p > 0) && tail.is_some();
+    }
+    false
+}
+
+/// Opens a validated web URL in the OS default browser.
+pub fn os_open_url(url: &str) {
+    if !valid_open_url(url) {
+        return;
+    }
+    os_open(url, false);
+}
+
 /// Opens a path with the OS default handler, or reveals it in the file manager.
 pub fn os_open(path: &str, reveal: bool) {
+    if path.is_empty() || path.chars().any(|c| c.is_control()) {
+        return;
+    }
     #[cfg(windows)]
     {
         // The shell's own calls take the path as it is. Explorer's command
@@ -1226,6 +1254,10 @@ pub fn os_open(path: &str, reveal: bool) {
         let path = win_shell::plain_path(path);
         std::thread::spawn(move || {
             if !win_shell::open(&path, reveal) {
+                // Never break out of raw_arg quotes if `"` is present.
+                if path.contains('"') {
+                    return;
+                }
                 use std::os::windows::process::CommandExt;
                 let mut cmd = std::process::Command::new("explorer");
                 if reveal {
@@ -1239,17 +1271,27 @@ pub fn os_open(path: &str, reveal: bool) {
     }
     #[cfg(target_os = "macos")]
     {
+        let safe_arg = if !path.contains("://") && path.starts_with('-') {
+            format!("./{path}")
+        } else {
+            path.to_string()
+        };
         let mut cmd = std::process::Command::new("open");
         if reveal {
             cmd.arg("-R");
         }
-        cmd.arg(path);
+        cmd.arg(safe_arg);
         let _ = cmd.spawn();
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     {
+        let safe_arg = if !path.contains("://") && path.starts_with('-') {
+            format!("./{path}")
+        } else {
+            path.to_string()
+        };
         let mut cmd = std::process::Command::new("xdg-open");
-        let p = std::path::Path::new(path);
+        let p = std::path::Path::new(&safe_arg);
         if reveal {
             cmd.arg(p.parent().unwrap_or(p));
         } else {
@@ -1341,5 +1383,20 @@ mod tests {
                 assert!(shift.abs() < 0.5, "{}: {shift}", l.code);
             }
         }
+    }
+
+    #[test]
+    fn open_url_validation() {
+        assert!(valid_open_url("https://www.squirreldisk.com/c/abc?p=home"));
+        assert!(valid_open_url("http://127.0.0.1:53682/auth?state=xyz"));
+        assert!(!valid_open_url("http://evil.example/phish"));
+        assert!(!valid_open_url("http://127.0.0.1:0/auth"));
+        assert!(!valid_open_url("http://127.0.0.1:99999/auth"));
+        assert!(!valid_open_url("file:///etc/passwd"));
+        assert!(!valid_open_url("ms-msdt:/id"));
+        assert!(!valid_open_url("https://example.com/\" --arg"));
+        assert!(!valid_open_url("https://example.com/a b"));
+        assert!(!valid_open_url("https://example.com/a\nb"));
+        assert!(!valid_open_url("https://user@example.com/"));
     }
 }
